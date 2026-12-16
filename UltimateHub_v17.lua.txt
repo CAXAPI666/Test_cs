@@ -1,0 +1,1059 @@
+--[=[
+    ULTIMATE HUB v17 - CLEAN SQUARE ESP + AIMBOT + STRONG FPS BOOST + FOV 60..170 + MENU & TAB CUSTOMIZATION
+    Client-side Luau script using Rayfield UI library.
+    Everything starts OFF by default until toggled/adjusted by the user.
+]=]
+
+if _G.UltimateHubESP_Aim_Cleanup then
+    pcall(_G.UltimateHubESP_Aim_Cleanup)
+end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local Teams = game:GetService("Teams")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local ok, Rayfield = pcall(function()
+    return loadstring(game:HttpGet("https://sirius.menu/rayfield"))()
+end)
+
+if not ok or not Rayfield then
+    warn("[Hub] Rayfield load failed.")
+    return
+end
+
+local function notify(title, msg, dur)
+    pcall(function()
+        Rayfield:Notify({
+            Title = title,
+            Content = msg,
+            Duration = dur or 2
+        })
+    end)
+end
+
+local Window = Rayfield:CreateWindow({
+    Name = "ULTIMATE HUB v17",
+    Icon = 0,
+    LoadingTitle = "ULTIMATE HUB v17",
+    LoadingSubtitle = "Square ESP • Aimbot • FPS Boost • Custom UI",
+    Theme = "Default",
+    DisableRayfieldPrompts = true,
+    DisableBuildWarnings = true,
+    ConfigurationSaving = { Enabled = false },
+    Discord = { Enabled = false },
+    KeySystem = false
+})
+
+local flags = {
+    espEnabled = false,
+    aimEnabled = false,
+    headSnapOnShot = false,
+    fps = false
+}
+
+local settings = {
+    aimRadius = 130,
+    snapRadius = 65,
+    aimSmoothness = 0.28,
+    snapSmoothness = 0.92,
+    aimMaxDistance = 1500,
+    espMaxDistance = 1200,
+    screenFov = 90,
+    scanInterval = 1.6,
+    minScanGap = 0.75,
+    menuTheme = "Default",
+    menuOpacity = 0,
+    accentHex = "#488CFF",
+    showCornerBadges = true
+}
+
+local COLORS = {
+    Enemy = Color3.fromRGB(255, 72, 92),
+    Ally = Color3.fromRGB(45, 225, 205),
+    NPCEnemy = Color3.fromRGB(255, 168, 60),
+    NPCAlly = Color3.fromRGB(80, 235, 155),
+    BoxBack = Color3.fromRGB(10, 12, 18),
+    Health = Color3.fromRGB(72, 245, 112),
+    HealthMid = Color3.fromRGB(255, 202, 62),
+    HealthLow = Color3.fromRGB(255, 72, 72),
+    FovIdle = Color3.fromRGB(225, 230, 245),
+    FovLocked = Color3.fromRGB(255, 80, 100),
+    SnapCircle = Color3.fromRGB(255, 215, 70)
+}
+
+local THEMES = {
+    "Default",
+    "DarkBlue",
+    "AmberGlow",
+    "Light",
+    "Ocean",
+    "Serenity",
+    "Bloom",
+    "Green"
+}
+
+local ACCENT_PRESETS = {
+    ["Cobalt Blue"] = "#488CFF",
+    ["Crimson Rose"] = "#FF4868",
+    ["Emerald Mint"] = "#28E098",
+    ["Solar Amber"] = "#FFB02E",
+    ["Violet Pulse"] = "#9B6BFF"
+}
+
+local MAX_NPC_SCAN_ITEMS = 450
+local fovUserChanged = false
+local savedScreenFov = nil
+
+local function applyScreenFov(fovVal)
+    local num = math.clamp(tonumber(fovVal) or settings.screenFov or 90, 60, 170)
+    settings.screenFov = num
+    local camera = Workspace.CurrentCamera
+    if camera then
+        if savedScreenFov == nil then
+            savedScreenFov = camera.FieldOfView
+        end
+        pcall(function()
+            camera.FieldOfView = num
+        end)
+    end
+end
+
+local function restoreScreenFov()
+    local camera = Workspace.CurrentCamera
+    if camera and savedScreenFov ~= nil then
+        pcall(function()
+            camera.FieldOfView = math.clamp(savedScreenFov, 20, 120)
+        end)
+    end
+    savedScreenFov = nil
+end
+
+local alive = true
+local targetRecords = {}
+local overlayRecords = {}
+local connections = {}
+local lastScan = 0
+local scanRequested = false
+local firingActive = false
+local shotPulseUntil = 0
+local sideCache = setmetatable({}, { __mode = "k" })
+local SIDE_CACHE_TTL = 1.2
+
+--============================================================
+-- Menu & Tab Customization Engine
+--============================================================
+local function parseHexColor(hexStr)
+    if type(hexStr) ~= "string" then
+        return Color3.fromRGB(72, 140, 255)
+    end
+    local clean = hexStr:gsub("#", ""):gsub("%s+", "")
+    if #clean ~= 6 then
+        return Color3.fromRGB(72, 140, 255)
+    end
+    local r = tonumber(clean:sub(1, 2), 16)
+    local g = tonumber(clean:sub(3, 4), 16)
+    local b = tonumber(clean:sub(5, 6), 16)
+    if not r or not g or not b then
+        return Color3.fromRGB(72, 140, 255)
+    end
+    return Color3.fromRGB(r, g, b)
+end
+
+local function applyMenuTheme(themeName)
+    if not themeName then return end
+    settings.menuTheme = themeName
+    pcall(function()
+        if Window and Window.ModifyTheme then
+            Window.ModifyTheme(themeName)
+        elseif Rayfield and Rayfield.ModifyTheme then
+            Rayfield:ModifyTheme(themeName)
+        end
+    end)
+end
+
+local function findRayfieldRootGui()
+    for _, gui in ipairs(PlayerGui:GetChildren()) do
+        if gui:IsA("ScreenGui") and gui.Name ~= "UltimateHubESPOverlay" then
+            local hasMain = gui:FindFirstChild("Main", true)
+            if hasMain then
+                return gui
+            end
+        end
+    end
+    return nil
+end
+
+local function applyMenuOpacity(pct)
+    local num = math.clamp(tonumber(pct) or 0, 0, 60)
+    settings.menuOpacity = num
+    local rootGui = findRayfieldRootGui()
+    if not rootGui then return end
+    local extraTrans = num / 100
+    for _, obj in ipairs(rootGui:GetDescendants()) do
+        if obj:IsA("Frame") or obj:IsA("ScrollingFrame") or obj:IsA("TextButton") or obj:IsA("TextBox") then
+            local baseTrans = obj:GetAttribute("HubBaseTransparency")
+            if baseTrans == nil then
+                baseTrans = obj.BackgroundTransparency
+                obj:SetAttribute("HubBaseTransparency", baseTrans)
+            end
+            if baseTrans < 0.99 then
+                obj.BackgroundTransparency = math.clamp(baseTrans + extraTrans * 0.65, 0, 0.92)
+            end
+        end
+    end
+end
+
+local function applyAccentColor(hexStr)
+    settings.accentHex = hexStr or "#488CFF"
+    local col = parseHexColor(settings.accentHex)
+    local rootGui = findRayfieldRootGui()
+    if not rootGui then return end
+    for _, obj in ipairs(rootGui:GetDescendants()) do
+        if obj:IsA("UIStroke") then
+            local baseCol = obj:GetAttribute("HubBaseStrokeColor")
+            if baseCol == nil then
+                baseCol = obj.Color
+                obj:SetAttribute("HubBaseStrokeColor", baseCol)
+            end
+            -- Tint highlighted borders subtly while keeping dark/neutral borders readable
+            local lum = (baseCol.R + baseCol.G + baseCol.B) / 3
+            if lum > 0.22 then
+                obj.Color = baseCol:Lerp(col, 0.55)
+            end
+        elseif obj:IsA("Frame") and obj.Size == UDim2.new(1, 0, 0, 1) then
+            obj.BackgroundColor3 = col
+        end
+    end
+end
+
+--============================================================
+-- Lightweight Team / Relation Helper
+--============================================================
+local function getTargetColorAndTag(record)
+    if record.isPlayer and record.player then
+        local sameTeam = false
+        if LocalPlayer.Team and record.player.Team then
+            sameTeam = (LocalPlayer.Team == record.player.Team)
+        elseif LocalPlayer.TeamColor and record.player.TeamColor and (#Teams:GetTeams() > 0 or LocalPlayer.TeamColor ~= BrickColor.White()) then
+            sameTeam = (LocalPlayer.TeamColor == record.player.TeamColor)
+        end
+
+        local teamName = record.player.Team and string.upper(record.player.Team.Name) or nil
+        if sameTeam then
+            return COLORS.Ally, teamName or "ALLY"
+        end
+        return COLORS.Enemy, teamName or "ENEMY"
+    end
+
+    local now = os.clock()
+    local cached = sideCache[record.model]
+    if cached and (now - cached.t) < SIDE_CACHE_TTL then
+        return cached.color, cached.tag
+    end
+
+    local color, tag = COLORS.NPCEnemy, "NPC"
+    local attrTeam = record.model:GetAttribute("Team") or record.model:GetAttribute("Faction") or record.model:GetAttribute("Side")
+    if attrTeam then
+        local s = string.lower(tostring(attrTeam))
+        if s:find("ally", 1, true) or s:find("friend", 1, true) then
+            color, tag = COLORS.NPCAlly, "ALLY NPC"
+        end
+    end
+
+    sideCache[record.model] = { color = color, tag = tag, t = now }
+    return color, tag
+end
+
+--============================================================
+-- Overlay GUI (Clean Square ESP + Aim / Snap Circles)
+--============================================================
+local oldOverlay = PlayerGui:FindFirstChild("UltimateHubESPOverlay")
+if oldOverlay then
+    pcall(function() oldOverlay:Destroy() end)
+end
+
+local OverlayGui = Instance.new("ScreenGui")
+OverlayGui.Name = "UltimateHubESPOverlay"
+OverlayGui.ResetOnSpawn = false
+OverlayGui.IgnoreGuiInset = true
+OverlayGui.DisplayOrder = 999
+OverlayGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+OverlayGui.Parent = PlayerGui
+
+local FovCircle = Instance.new("Frame")
+FovCircle.Name = "FOVCircle"
+FovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FovCircle.BackgroundTransparency = 1
+FovCircle.Visible = false
+FovCircle.ZIndex = 20
+FovCircle.Parent = OverlayGui
+
+local FovCorner = Instance.new("UICorner")
+FovCorner.CornerRadius = UDim.new(1, 0)
+FovCorner.Parent = FovCircle
+
+local FovStroke = Instance.new("UIStroke")
+FovStroke.Thickness = 1.6
+FovStroke.Color = COLORS.FovIdle
+FovStroke.Transparency = 0.16
+FovStroke.Parent = FovCircle
+
+local SnapCircle = Instance.new("Frame")
+SnapCircle.Name = "SnapCircle"
+SnapCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+SnapCircle.BackgroundTransparency = 1
+SnapCircle.Visible = false
+SnapCircle.ZIndex = 21
+SnapCircle.Parent = OverlayGui
+
+local SnapCorner = Instance.new("UICorner")
+SnapCorner.CornerRadius = UDim.new(1, 0)
+SnapCorner.Parent = SnapCircle
+
+local SnapStroke = Instance.new("UIStroke")
+SnapStroke.Thickness = 1.6
+SnapStroke.Color = COLORS.SnapCircle
+SnapStroke.Transparency = 0.18
+SnapStroke.Parent = SnapCircle
+
+local TargetLabel = Instance.new("TextLabel")
+TargetLabel.Name = "TargetLabel"
+TargetLabel.AnchorPoint = Vector2.new(0.5, 0)
+TargetLabel.Size = UDim2.fromOffset(250, 20)
+TargetLabel.BackgroundTransparency = 0.25
+TargetLabel.BackgroundColor3 = Color3.fromRGB(16, 16, 22)
+TargetLabel.Font = Enum.Font.GothamBold
+TargetLabel.TextSize = 11
+TargetLabel.TextColor3 = Color3.fromRGB(255, 95, 115)
+TargetLabel.TextStrokeTransparency = 0.2
+TargetLabel.Visible = false
+TargetLabel.ZIndex = 23
+TargetLabel.Parent = OverlayGui
+
+local TargetCorner = Instance.new("UICorner")
+TargetCorner.CornerRadius = UDim.new(0, 6)
+TargetCorner.Parent = TargetLabel
+
+local function makeTextLabel(parent, name, height, textSize)
+    local label = Instance.new("TextLabel")
+    label.Name = name
+    label.BackgroundTransparency = 1
+    label.BorderSizePixel = 0
+    label.Size = UDim2.fromOffset(220, height)
+    label.Font = Enum.Font.GothamBold
+    label.TextSize = textSize or 11
+    label.TextColor3 = Color3.new(1, 1, 1)
+    label.TextStrokeColor3 = Color3.fromRGB(10, 10, 16)
+    label.TextStrokeTransparency = 0.12
+    label.TextXAlignment = Enum.TextXAlignment.Center
+    label.TextYAlignment = Enum.TextYAlignment.Center
+    label.Visible = false
+    label.ZIndex = 8
+    label.Parent = parent
+    return label
+end
+
+local function createSquareBox(parent)
+    local outer = Instance.new("Frame")
+    outer.Name = "SquareOuter"
+    outer.BackgroundColor3 = COLORS.BoxBack
+    outer.BackgroundTransparency = 0.88
+    outer.BorderSizePixel = 0
+    outer.Visible = false
+    outer.ZIndex = 5
+    outer.Parent = parent
+
+    local outerStroke = Instance.new("UIStroke")
+    outerStroke.Thickness = 3
+    outerStroke.Color = COLORS.BoxBack
+    outerStroke.Transparency = 0.45
+    outerStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    outerStroke.Parent = outer
+
+    local box = Instance.new("Frame")
+    box.Name = "SquareBox"
+    box.BackgroundTransparency = 1
+    box.BorderSizePixel = 0
+    box.Size = UDim2.fromScale(1, 1)
+    box.Visible = true
+    box.ZIndex = 6
+    box.Parent = outer
+
+    local boxStroke = Instance.new("UIStroke")
+    boxStroke.Thickness = 1.6
+    boxStroke.Color = COLORS.Enemy
+    boxStroke.Transparency = 0.05
+    boxStroke.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
+    boxStroke.Parent = box
+
+    return outer, boxStroke
+end
+
+local function createOverlay(model)
+    local container = Instance.new("Frame")
+    container.Name = "ESP_" .. model.Name
+    container.BackgroundTransparency = 1
+    container.Size = UDim2.fromScale(1, 1)
+    container.Visible = false
+    container.Parent = OverlayGui
+
+    local boxFrame, boxStroke = createSquareBox(container)
+    local nameLabel = makeTextLabel(container, "Name", 15, 11)
+    local hpLabel = makeTextLabel(container, "HealthText", 14, 10)
+    local distanceLabel = makeTextLabel(container, "Distance", 14, 10)
+
+    local hpBack = Instance.new("Frame")
+    hpBack.Name = "HealthBarBack"
+    hpBack.BorderSizePixel = 0
+    hpBack.BackgroundColor3 = Color3.fromRGB(14, 16, 22)
+    hpBack.BackgroundTransparency = 0.2
+    hpBack.Visible = false
+    hpBack.ZIndex = 7
+    hpBack.Parent = container
+
+    local hpCorner = Instance.new("UICorner")
+    hpCorner.CornerRadius = UDim.new(0, 2)
+    hpCorner.Parent = hpBack
+
+    local hpFill = Instance.new("Frame")
+    hpFill.Name = "HealthBarFill"
+    hpFill.BorderSizePixel = 0
+    hpFill.BackgroundColor3 = COLORS.Health
+    hpFill.AnchorPoint = Vector2.new(0, 1)
+    hpFill.Position = UDim2.new(0, 0, 1, 0)
+    hpFill.Size = UDim2.new(1, 0, 1, 0)
+    hpFill.ZIndex = 8
+    hpFill.Parent = hpBack
+
+    local hpFillCorner = Instance.new("UICorner")
+    hpFillCorner.CornerRadius = UDim.new(0, 2)
+    hpFillCorner.Parent = hpFill
+
+    return {
+        container = container,
+        boxFrame = boxFrame,
+        boxStroke = boxStroke,
+        nameLabel = nameLabel,
+        hpLabel = hpLabel,
+        distanceLabel = distanceLabel,
+        hpBack = hpBack,
+        hpFill = hpFill
+    }
+end
+
+local function destroyOverlay(model)
+    local data = overlayRecords[model]
+    if not data then return end
+    if data.container then pcall(function() data.container:Destroy() end) end
+    overlayRecords[model] = nil
+end
+
+local function setOverlayHidden(data)
+    if not data then return end
+    data.container.Visible = false
+    data.boxFrame.Visible = false
+    data.nameLabel.Visible = false
+    data.hpLabel.Visible = false
+    data.distanceLabel.Visible = false
+    data.hpBack.Visible = false
+end
+
+local function getRoot(model, humanoid)
+    return model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("UpperTorso")
+        or model:FindFirstChild("Torso")
+        or model:FindFirstChild("Head")
+        or (humanoid and humanoid.RootPart)
+end
+
+local function getCharacterParts(model)
+    if not model or not model.Parent or not model:IsA("Model") then return nil, nil end
+    local humanoid = model:FindFirstChildOfClass("Humanoid")
+    if not humanoid then return nil, nil end
+    local root = getRoot(model, humanoid)
+    if not root then return nil, nil end
+    return humanoid, root
+end
+
+local function scanTargets(force)
+    local now = os.clock()
+    if not force and (now - lastScan) < settings.minScanGap then return end
+
+    local found = {}
+    local list = {}
+
+    for _, player in ipairs(Players:GetPlayers()) do
+        if player ~= LocalPlayer and player.Character then
+            local humanoid, root = getCharacterParts(player.Character)
+            if humanoid and root then
+                table.insert(list, {
+                    model = player.Character,
+                    humanoid = humanoid,
+                    root = root,
+                    player = player,
+                    isPlayer = true
+                })
+                found[player.Character] = true
+            end
+        end
+    end
+
+    local scannedCount = 0
+    for _, obj in ipairs(Workspace:GetDescendants()) do
+        scannedCount += 1
+        if scannedCount > MAX_NPC_SCAN_ITEMS then
+            break
+        end
+        if obj:IsA("Model") and not found[obj] and not Players:GetPlayerFromCharacter(obj) then
+            local humanoid, root = getCharacterParts(obj)
+            if humanoid and root then
+                table.insert(list, {
+                    model = obj,
+                    humanoid = humanoid,
+                    root = root,
+                    player = nil,
+                    isPlayer = false
+                })
+                found[obj] = true
+            end
+        end
+    end
+
+    for model in pairs(overlayRecords) do
+        if not found[model] or not model.Parent then
+            destroyOverlay(model)
+        end
+    end
+
+    for _, record in ipairs(list) do
+        if flags.espEnabled and not overlayRecords[record.model] then
+            overlayRecords[record.model] = createOverlay(record.model)
+        elseif not flags.espEnabled then
+            destroyOverlay(record.model)
+        end
+    end
+
+    targetRecords = list
+    lastScan = now
+    scanRequested = false
+end
+
+local function projectModelBounds(model, camera)
+    local okBox, boxCFrame, boxSize = pcall(function()
+        return model:GetBoundingBox()
+    end)
+    if not okBox or not boxCFrame or not boxSize then return nil end
+
+    local half = boxSize * 0.5
+    local minX, minY = math.huge, math.huge
+    local maxX, maxY = -math.huge, -math.huge
+    local visibleCorners = 0
+
+    for xSign = -1, 1, 2 do
+        for ySign = -1, 1, 2 do
+            for zSign = -1, 1, 2 do
+                local worldPoint = (boxCFrame * CFrame.new(
+                    half.X * xSign,
+                    half.Y * ySign,
+                    half.Z * zSign
+                )).Position
+                local point = camera:WorldToViewportPoint(worldPoint)
+                if point.Z > 0 then
+                    visibleCorners += 1
+                    if point.X < minX then minX = point.X end
+                    if point.Y < minY then minY = point.Y end
+                    if point.X > maxX then maxX = point.X end
+                    if point.Y > maxY then maxY = point.Y end
+                end
+            end
+        end
+    end
+
+    if visibleCorners < 2 then return nil end
+    local viewport = camera.ViewportSize
+    if maxX < 0 or maxY < 0 or minX > viewport.X or minY > viewport.Y then return nil end
+
+    minX = math.clamp(minX, 0, viewport.X)
+    minY = math.clamp(minY, 0, viewport.Y)
+    maxX = math.clamp(maxX, 0, viewport.X)
+    maxY = math.clamp(maxY, 0, viewport.Y)
+
+    if (maxX - minX) < 3 or (maxY - minY) < 4 then return nil end
+    return minX, minY, maxX, maxY
+end
+
+local function updateOverlay(record, camera)
+    local model = record.model
+    local data = overlayRecords[model]
+    if not data then return end
+
+    if not flags.espEnabled or not model.Parent or not record.humanoid.Parent or record.humanoid.Health <= 0 then
+        setOverlayHidden(data)
+        return
+    end
+
+    local root = getRoot(model, record.humanoid)
+    if not root then
+        setOverlayHidden(data)
+        return
+    end
+
+    local distance = (root.Position - camera.CFrame.Position).Magnitude
+    if distance > settings.espMaxDistance then
+        setOverlayHidden(data)
+        return
+    end
+
+    local minX, minY, maxX, maxY = projectModelBounds(model, camera)
+    if not minX then
+        setOverlayHidden(data)
+        return
+    end
+
+    local accent, roleLabel = getTargetColorAndTag(record)
+    local width = maxX - minX
+    local height = maxY - minY
+
+    data.container.Visible = true
+    data.boxFrame.Visible = true
+    data.boxFrame.Position = UDim2.fromOffset(minX, minY)
+    data.boxFrame.Size = UDim2.fromOffset(width, height)
+    data.boxStroke.Color = accent
+
+    local baseName = record.player and record.player.DisplayName or model.Name
+    data.nameLabel.Visible = settings.showCornerBadges
+    data.nameLabel.Text = string.format("[%s] %s", roleLabel, baseName)
+    data.nameLabel.TextColor3 = accent
+    data.nameLabel.Position = UDim2.fromOffset(minX + width * 0.5 - 110, math.max(0, minY - 17))
+
+    local health = math.max(0, record.humanoid.Health)
+    local ratio = math.clamp(health / math.max(1, record.humanoid.MaxHealth), 0, 1)
+    local hpColor = ratio <= 0.3 and COLORS.HealthLow or (ratio <= 0.65 and COLORS.HealthMid or COLORS.Health)
+
+    data.hpBack.Visible = true
+    data.hpBack.Position = UDim2.fromOffset(math.max(0, minX - 7), minY)
+    data.hpBack.Size = UDim2.fromOffset(4, height)
+    data.hpFill.Size = UDim2.new(1, 0, ratio, 0)
+    data.hpFill.Position = UDim2.new(0, 0, 1, 0)
+    data.hpFill.BackgroundColor3 = hpColor
+
+    data.hpLabel.Visible = settings.showCornerBadges
+    data.hpLabel.Text = string.format("%d HP", math.floor(health + 0.5))
+    data.hpLabel.TextColor3 = hpColor
+    data.hpLabel.Position = UDim2.fromOffset(minX + width * 0.5 - 110, maxY + 2)
+
+    data.distanceLabel.Visible = settings.showCornerBadges
+    data.distanceLabel.Text = string.format("%.0f m", distance)
+    data.distanceLabel.Position = UDim2.fromOffset(minX + width * 0.5 - 110, maxY + 15)
+end
+
+--============================================================
+-- Aimbot & Shot Head Snap
+--============================================================
+local function triggerShotPulse()
+    shotPulseUntil = os.clock() + 0.16
+end
+
+connections[#connections + 1] = UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        firingActive = true
+        triggerShotPulse()
+    end
+    if gameProcessed then return end
+    if input.KeyCode == Enum.KeyCode.Q then
+        flags.aimEnabled = not flags.aimEnabled
+        notify("AIM", flags.aimEnabled and "ON" or "OFF", 1.5)
+    elseif input.KeyCode == Enum.KeyCode.H then
+        flags.espEnabled = not flags.espEnabled
+        scanRequested = true
+        notify("ESP", flags.espEnabled and "ON" or "OFF", 1.5)
+    end
+end)
+
+connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+        firingActive = false
+    end
+end)
+
+local function isShotWindowActive()
+    return firingActive or (os.clock() <= shotPulseUntil)
+end
+
+local function updateCircles(camera, hasTarget)
+    if not camera then return end
+    local viewport = camera.ViewportSize
+
+    FovCircle.Size = UDim2.fromOffset(settings.aimRadius * 2, settings.aimRadius * 2)
+    FovCircle.Position = UDim2.fromOffset(viewport.X * 0.5, viewport.Y * 0.5)
+    FovCircle.Visible = flags.aimEnabled
+    FovStroke.Color = hasTarget and COLORS.FovLocked or COLORS.FovIdle
+
+    SnapCircle.Size = UDim2.fromOffset(settings.snapRadius * 2, settings.snapRadius * 2)
+    SnapCircle.Position = UDim2.fromOffset(viewport.X * 0.5, viewport.Y * 0.5)
+    SnapCircle.Visible = flags.headSnapOnShot
+    SnapStroke.Color = isShotWindowActive() and COLORS.FovLocked or COLORS.SnapCircle
+end
+
+local function getHeadOrAimPart(record, preferHead)
+    local model = record.model
+    if preferHead then
+        return model:FindFirstChild("Head") or model:FindFirstChild("UpperTorso") or record.root
+    end
+    return model:FindFirstChild("UpperTorso") or model:FindFirstChild("Head") or record.root
+end
+
+local function updateAimAndSnap(camera)
+    local shotNow = flags.headSnapOnShot and isShotWindowActive()
+    if not flags.aimEnabled and not shotNow then
+        updateCircles(camera, false)
+        TargetLabel.Visible = false
+        return
+    end
+
+    local viewport = camera.ViewportSize
+    local center = Vector2.new(viewport.X * 0.5, viewport.Y * 0.5)
+    local activeRad = shotNow and settings.snapRadius or settings.aimRadius
+
+    local bestRecord = nil
+    local bestPart = nil
+    local bestDist = activeRad
+    local bestWorldDist = 0
+
+    for _, record in ipairs(targetRecords) do
+        if record.model.Parent and record.humanoid.Parent and record.humanoid.Health > 0 then
+            local part = getHeadOrAimPart(record, shotNow)
+            if part and part:IsA("BasePart") then
+                local screenPos, onScreen = camera:WorldToViewportPoint(part.Position)
+                if onScreen and screenPos.Z > 0 then
+                    local screenDist = (Vector2.new(screenPos.X, screenPos.Y) - center).Magnitude
+                    local worldDist = (part.Position - camera.CFrame.Position).Magnitude
+                    if screenDist <= bestDist and worldDist <= settings.aimMaxDistance then
+                        bestDist = screenDist
+                        bestWorldDist = worldDist
+                        bestRecord = record
+                        bestPart = part
+                    end
+                end
+            end
+        end
+    end
+
+    if bestRecord and bestPart then
+        updateCircles(camera, true)
+        local alpha = shotNow and settings.snapSmoothness or settings.aimSmoothness
+        local desired = CFrame.lookAt(camera.CFrame.Position, bestPart.Position)
+        camera.CFrame = camera.CFrame:Lerp(desired, math.clamp(alpha, 0.01, 1))
+
+        local labelName = bestRecord.player and bestRecord.player.DisplayName or bestRecord.model.Name
+        TargetLabel.Text = string.format("%s: %s (%.0fm)", shotNow and "HEAD SNAP" or "AIM", labelName, bestWorldDist)
+        TargetLabel.Position = UDim2.fromOffset(viewport.X * 0.5 - 125, viewport.Y * 0.5 + activeRad + 8)
+        TargetLabel.Visible = true
+    else
+        updateCircles(camera, false)
+        TargetLabel.Visible = false
+    end
+end
+
+--============================================================
+-- Strong FPS Boost
+--============================================================
+local fpsSnapshot = nil
+local propertySnapshots = setmetatable({}, { __mode = "k" })
+
+local function applyStrongFpsToInstance(instance)
+    if not flags.fps then return end
+    if instance:IsA("BasePart") then
+        if propertySnapshots[instance] == nil then
+            propertySnapshots[instance] = {
+                castShadow = instance.CastShadow,
+                material = instance.Material
+            }
+        end
+        instance.CastShadow = false
+        if instance:IsA("MeshPart") or instance:IsA("Part") then
+            if instance.Material ~= Enum.Material.SmoothPlastic and instance.Material ~= Enum.Material.Neon then
+                instance.Material = Enum.Material.SmoothPlastic
+            end
+        end
+    elseif instance:IsA("ParticleEmitter") or instance:IsA("Smoke")
+        or instance:IsA("Fire") or instance:IsA("Sparkles") or instance:IsA("Trail") or instance:IsA("Beam") then
+        if propertySnapshots[instance] == nil then
+            propertySnapshots[instance] = { enabled = instance.Enabled }
+        end
+        instance.Enabled = false
+    elseif instance:IsA("Decal") or instance:IsA("Texture") then
+        if propertySnapshots[instance] == nil then
+            propertySnapshots[instance] = { transparency = instance.Transparency }
+        end
+        instance.Transparency = 1
+    elseif instance:IsA("PostEffect") then
+        if propertySnapshots[instance] == nil then
+            propertySnapshots[instance] = { enabled = instance.Enabled }
+        end
+        instance.Enabled = false
+    end
+end
+
+local function setFpsMode(enabled)
+    if enabled == flags.fps then return end
+    flags.fps = enabled
+
+    if enabled then
+        fpsSnapshot = {
+            globalShadows = Lighting.GlobalShadows,
+            fogEnd = Lighting.FogEnd,
+            brightness = Lighting.Brightness,
+            environmentDiffuseScale = Lighting.EnvironmentDiffuseScale,
+            environmentSpecularScale = Lighting.EnvironmentSpecularScale
+        }
+
+        pcall(function()
+            Lighting.GlobalShadows = false
+            Lighting.FogEnd = 1000000
+            Lighting.Brightness = 1.5
+            Lighting.EnvironmentDiffuseScale = 0
+            Lighting.EnvironmentSpecularScale = 0
+        end)
+
+        for _, eff in ipairs(Lighting:GetChildren()) do
+            if eff:IsA("PostEffect") or eff:IsA("Atmosphere") then
+                if propertySnapshots[eff] == nil then
+                    propertySnapshots[eff] = { enabled = eff.Enabled }
+                end
+                pcall(function() eff.Enabled = false end)
+            end
+        end
+
+        local processed = 0
+        for _, item in ipairs(Workspace:GetDescendants()) do
+            applyStrongFpsToInstance(item)
+            processed += 1
+            if processed % 350 == 0 then
+                task.wait()
+                if not alive or not flags.fps then return end
+            end
+        end
+    else
+        if fpsSnapshot then
+            pcall(function()
+                Lighting.GlobalShadows = fpsSnapshot.globalShadows
+                Lighting.FogEnd = fpsSnapshot.fogEnd
+                Lighting.Brightness = fpsSnapshot.brightness
+                Lighting.EnvironmentDiffuseScale = fpsSnapshot.environmentDiffuseScale
+                Lighting.EnvironmentSpecularScale = fpsSnapshot.environmentSpecularScale
+            end)
+            fpsSnapshot = nil
+        end
+        for instance, snap in pairs(propertySnapshots) do
+            if instance and instance.Parent then
+                pcall(function()
+                    if snap.castShadow ~= nil then instance.CastShadow = snap.castShadow end
+                    if snap.material ~= nil then instance.Material = snap.material end
+                    if snap.enabled ~= nil then instance.Enabled = snap.enabled end
+                    if snap.transparency ~= nil then instance.Transparency = snap.transparency end
+                end)
+            end
+            propertySnapshots[instance] = nil
+        end
+    end
+end
+
+connections[#connections + 1] = Workspace.DescendantAdded:Connect(function(instance)
+    if flags.fps then
+        task.defer(function()
+            if alive and flags.fps and instance.Parent then
+                pcall(applyStrongFpsToInstance, instance)
+            end
+        end)
+    end
+end)
+
+--============================================================
+-- Rayfield UI: Main Tab + Menu & Tab Customization Tab
+--============================================================
+local TabMain = Window:CreateTab("Main", 4483362458)
+local TabCustom = Window:CreateTab("Menu & Tabs", 4483362458)
+
+local function safeAddToggle(tab, name, defaultVal, fn)
+    pcall(function()
+        tab:CreateToggle({
+            Name = name,
+            CurrentValue = defaultVal,
+            Callback = function(v) pcall(fn, v) end
+        })
+    end)
+end
+
+local function safeAddSlider(tab, name, minVal, maxVal, inc, defaultVal, fn)
+    pcall(function()
+        tab:CreateSlider({
+            Name = name,
+            Range = { minVal, maxVal },
+            Increment = inc,
+            CurrentValue = defaultVal,
+            Callback = function(v) pcall(fn, v) end
+        })
+    end)
+end
+
+local function safeAddDropdown(tab, name, optionsList, currentOpt, fn)
+    pcall(function()
+        tab:CreateDropdown({
+            Name = name,
+            Options = optionsList,
+            CurrentOption = { currentOpt },
+            MultipleOptions = false,
+            Callback = function(selected)
+                local chosen = type(selected) == "table" and selected[1] or selected
+                if chosen then
+                    pcall(fn, chosen)
+                end
+            end
+        })
+    end)
+end
+
+local function safeAddInput(tab, name, placeholder, currentText, fn)
+    pcall(function()
+        tab:CreateInput({
+            Name = name,
+            CurrentValue = currentText or "",
+            PlaceholderText = placeholder or "",
+            RemoveTextAfterFocusLost = false,
+            Callback = function(txt)
+                pcall(fn, txt)
+            end
+        })
+    end)
+end
+
+local function safeAddButton(tab, name, fn)
+    pcall(function()
+        tab:CreateButton({
+            Name = name,
+            Callback = function()
+                pcall(fn)
+            end
+        })
+    end)
+end
+
+-- Main Tab controls (all OFF by default)
+safeAddToggle(TabMain, "Square ESP", flags.espEnabled, function(v)
+    flags.espEnabled = v
+    if v then scanRequested = true end
+end)
+safeAddToggle(TabMain, "AIM Assist", flags.aimEnabled, function(v) flags.aimEnabled = v end)
+safeAddToggle(TabMain, "Shot Head Snap", flags.headSnapOnShot, function(v) flags.headSnapOnShot = v end)
+safeAddToggle(TabMain, "FPS Boost (Strong)", flags.fps, function(v) setFpsMode(v) end)
+safeAddSlider(TabMain, "Screen FOV (60-170)", 60, 170, 1, settings.screenFov, function(v)
+    fovUserChanged = true
+    applyScreenFov(v)
+end)
+
+-- Menu & Tab Customization Tab
+safeAddDropdown(TabCustom, "Menu Theme", THEMES, settings.menuTheme, function(chosen)
+    applyMenuTheme(chosen)
+    applyAccentColor(settings.accentHex)
+    applyMenuOpacity(settings.menuOpacity)
+end)
+
+safeAddDropdown(TabCustom, "Accent Color Preset", {
+    "Cobalt Blue",
+    "Crimson Rose",
+    "Emerald Mint",
+    "Solar Amber",
+    "Violet Pulse"
+}, "Cobalt Blue", function(presetName)
+    local hex = ACCENT_PRESETS[presetName]
+    if hex then
+        applyAccentColor(hex)
+    end
+end)
+
+safeAddInput(TabCustom, "Custom Accent HEX (#RRGGBB)", "#488CFF", settings.accentHex, function(txt)
+    applyAccentColor(txt)
+end)
+
+safeAddSlider(TabCustom, "Menu Transparency (%)", 0, 60, 5, settings.menuOpacity, function(v)
+    applyMenuOpacity(v)
+end)
+
+safeAddToggle(TabCustom, "ESP Name / HP / Dist Tags", settings.showCornerBadges, function(v)
+    settings.showCornerBadges = v
+end)
+
+safeAddButton(TabCustom, "Reset Menu & Tab Style", function()
+    settings.menuTheme = "Default"
+    settings.accentHex = "#488CFF"
+    settings.menuOpacity = 0
+    settings.showCornerBadges = true
+    applyMenuTheme("Default")
+    applyAccentColor("#488CFF")
+    applyMenuOpacity(0)
+    notify("UI Reset", "Default menu & tab style restored", 1.8)
+end)
+
+--============================================================
+-- Lifecycle & Main Loop
+--============================================================
+connections[#connections + 1] = Players.PlayerAdded:Connect(function()
+    if flags.espEnabled then scanRequested = true end
+end)
+connections[#connections + 1] = Players.PlayerRemoving:Connect(function(player)
+    if player.Character then destroyOverlay(player.Character) end
+    if flags.espEnabled then scanRequested = true end
+end)
+connections[#connections + 1] = LocalPlayer.CharacterAdded:Connect(function()
+    if fovUserChanged then applyScreenFov(settings.screenFov) end
+    if flags.espEnabled then scanRequested = true end
+end)
+connections[#connections + 1] = Workspace:GetPropertyChangedSignal("CurrentCamera"):Connect(function()
+    if fovUserChanged then applyScreenFov(settings.screenFov) end
+end)
+
+connections[#connections + 1] = RunService.RenderStepped:Connect(function()
+    if not alive then return end
+    local camera = Workspace.CurrentCamera
+    if not camera then return end
+
+    if fovUserChanged and camera.FieldOfView ~= settings.screenFov then
+        pcall(function() camera.FieldOfView = settings.screenFov end)
+    end
+
+    if flags.espEnabled and (scanRequested or (os.clock() - lastScan) >= settings.scanInterval) then
+        scanTargets(false)
+    end
+
+    for _, record in ipairs(targetRecords) do
+        if flags.espEnabled then
+            updateOverlay(record, camera)
+        else
+            local data = overlayRecords[record.model]
+            if data then setOverlayHidden(data) end
+        end
+    end
+
+    updateAimAndSnap(camera)
+end)
+
+_G.UltimateHubESP_Aim_Cleanup = function()
+    alive = false
+    for _, connection in ipairs(connections) do
+        pcall(function() connection:Disconnect() end)
+    end
+    for model in pairs(overlayRecords) do destroyOverlay(model) end
+    if flags.fps then setFpsMode(false) end
+    restoreScreenFov()
+    if OverlayGui then pcall(function() OverlayGui:Destroy() end) end
+    _G.UltimateHubESP_Aim_Cleanup = nil
+end
+
+notify("HUB v17", "Ready • All OFF", 2)
