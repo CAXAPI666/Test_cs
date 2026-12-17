@@ -1,0 +1,2347 @@
+--[=[
+    AETHER SUITE v7.4 — KILL EFFECTS, POLISHED ANIMATED UI,
+    DRAGGABLE HUDs & RESIZABLE "ОТКРЫТЬ МЕНЮ" BUTTON
+    Improvements in v7.4:
+      - Lightweight, pooled Kill Effects ("Эффекты убийства") when eliminating
+        players or NPCs (with toggle ВКЛ/ВЫКЛ in Home & Visuals/Effects):
+          * Animated Kill Banner ("УСТРАНЕНО" / "ELIMINATED" + target name & total kills)
+          * Expanding shockwave ring & crisp radial burst lines on screen
+          * Smooth fade-out & tween cleanup with zero per-frame allocation leaks
+      - More convenient & responsive UI:
+          * Quick status strip inside menu (Аимбот, ESP, Убийства, Позиции)
+          * Smooth hover, press and active-tab indicators with spring/quart tweens
+          * Draggable HUDs (FPS/Ping, Speed/Jump, Radar, Menu, Open Button)
+          * Resizable "Открыть меню" button (corner handle ◢ + width/height controls)
+]=]
+
+if _G.AetherSuite_v7_Cleanup then
+    pcall(_G.AetherSuite_v7_Cleanup)
+end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local Stats = game:GetService("Stats")
+local HttpService = game:GetService("HttpService")
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+--============================================================
+-- State, Flags, Settings & Colors
+--============================================================
+local CONFIG_DIR = "AetherSuite_v7_Configs"
+local LOADER_URL = "https://raw.githubusercontent.com/CAXAPI666/Test_cs/main/AetherSuite_v7_2_Unified.lua.txt"
+local MAX_HISTORY = 40
+local MAX_NOTIFS = 35
+local MAX_HIGHLIGHTS = 18
+local KILL_COOLDOWN = 0.28
+
+local AIM_PROFILES = {
+    Balanced = { fov = 120, smooth = 0.22, part = "Head", maxDist = 450 },
+    Precision = { fov = 75, smooth = 0.14, part = "Head", maxDist = 600 },
+    CloseRange = { fov = 180, smooth = 0.30, part = "HumanoidRootPart", maxDist = 220 }
+}
+
+local CROSSHAIR_STYLES = { "Cross", "Dot", "Plus" }
+
+local DEFAULT_POSITIONS = {
+    menu = { 0.5, -285, 0.5, -225 },
+    openBtn = { 0.5, -76, 0, 44 },
+    telemetry = { 0, 12, 0, 12 },
+    moveHud = { 0.5, -148, 1, -98 },
+    radar = { 1, -132, 0, 44 }
+}
+
+local state = {
+    lang = "ru",
+    lightTheme = false,
+    hidden = false,
+    fullscreenConfig = false,
+    menuWidth = 570,
+    menuHeight = 450,
+    openBtnWidth = 152,
+    openBtnHeight = 40,
+    uiTransparency = 0.05,
+    activeTab = "Home",
+    activeConfigName = "Default",
+    savedConfigNames = { "Default" },
+    selectedEspPlayers = {},
+    killCount = 0,
+    scriptCode = "-- Пример скрипта для Aether Suite v7.4\nprint('Привет из редактора скриптов!')\nreturn workspace.CurrentCamera.FieldOfView",
+    consoleInput = "return #game:GetService('Players'):GetPlayers()",
+    execHistory = {},
+    notifications = {},
+    positions = {
+        menu = { table.unpack(DEFAULT_POSITIONS.menu) },
+        openBtn = { table.unpack(DEFAULT_POSITIONS.openBtn) },
+        telemetry = { table.unpack(DEFAULT_POSITIONS.telemetry) },
+        moveHud = { table.unpack(DEFAULT_POSITIONS.moveHud) },
+        radar = { table.unpack(DEFAULT_POSITIONS.radar) }
+    },
+    testPoints = {
+        Alpha = CFrame.new(0, 12, 0),
+        Bravo = CFrame.new(50, 12, 50),
+        Spawn = CFrame.new(-50, 12, -50)
+    }
+}
+
+local flags = {
+    -- Аимбот (строго наведение в круге FOV с проверкой видимости)
+    aimbotEnabled = false,
+    aimShowFov = true,
+    aimVisibleOnly = true,
+    aimTeamCheck = true,
+    aimNpcTargets = false,
+    aimSelectedOnly = false,
+
+    -- Визуал, ESP и Эффекты убийства
+    espEnabled = true,
+    killEffectsEnabled = true,
+    box2d = true,
+    box3d = false,
+    radarEsp = true,
+    headDot = true,
+    snaplines = false,
+    tracers = false,
+    healthBar = true,
+    distanceEsp = true,
+    nameEsp = true,
+    skeletonEsp = true,
+    teamCheck = true,
+    hideTeammates = false,
+    selectedPlayersOnly = false,
+    npcEspEnabled = true,
+    npcOnlyMode = false,
+    crosshairEnabled = true,
+    uiIndicators = true,
+
+    -- Движение и тестовая карта
+    speedDisplay = true,
+    jumpDisplay = true,
+    flyMode = false,
+    noclipTestMap = false,
+
+    -- Телеметрия и оптимизация
+    telemetryHud = true,
+    fpsBoost = false,
+    antiSmokeFx = true,
+    autoRefresh = true
+}
+
+local settings = {
+    aimProfile = "Balanced",
+    aimFov = 120,
+    aimSmoothness = 0.22,
+    aimPart = "Head",
+    aimMaxDistance = 450,
+    circleTransparency = 0.35,
+    crosshairStyle = "Cross",
+    crosshairSize = 14,
+    maxDistance = 1200,
+    espFillTransparency = 0.90,
+    espOutlineTransparency = 0.15,
+    radarSize = 116,
+    radarRange = 220,
+    flySpeed = 48,
+    refreshInterval = 1.25,
+    scanInterval = 0.85,
+    allowedTestPlaceIds = {
+        [game.PlaceId] = false
+    }
+}
+
+local COLORS = {
+    Enemy = Color3.fromRGB(255, 76, 98),
+    Ally = Color3.fromRGB(24, 224, 198),
+    NPC = Color3.fromRGB(255, 174, 62),
+    Selected = Color3.fromRGB(255, 224, 72),
+    HealthHigh = Color3.fromRGB(72, 240, 128),
+    HealthMid = Color3.fromRGB(255, 206, 68),
+    HealthLow = Color3.fromRGB(255, 78, 84),
+    Snapline = Color3.fromRGB(178, 136, 255),
+    FovCircle = Color3.fromRGB(145, 91, 255),
+    Crosshair = Color3.fromRGB(64, 236, 168),
+    KillAccent = Color3.fromRGB(255, 86, 124)
+}
+
+local alive = true
+local connections = {}
+local targetList = {}
+local overlays = {}
+local trackedHumanoids = setmetatable({}, { __mode = "k" })
+local lastKillStamp = 0
+local lastScan = 0
+local scanDirty = true
+local lastUiTick = 0
+local lastTelemetryTick = 0
+local jumpStartY = nil
+local peakJump = 0
+local savedCollisions = {}
+local fpsSnap = nil
+local propSnap = setmetatable({}, { __mode = "k" })
+
+-- Forward declarations
+local rebuildNav, rebuildContent, applyTheme, applyUiTransparency, applyWindowLayout, applyAimProfile, applySavedPositions, playKillEffect
+
+--============================================================
+-- Helper: Universal Draggable (works with Mouse & Touch)
+--============================================================
+local function makeDraggable(dragHandle, targetFrame, onMoved, isBlocked)
+    local dragging = false
+    local dragInput = nil
+    local dragStart = nil
+    local startPos = nil
+
+    dragHandle.InputBegan:Connect(function(inp)
+        if isBlocked and isBlocked() then return end
+        if inp.UserInputType == Enum.UserInputType.MouseButton1 or inp.UserInputType == Enum.UserInputType.Touch then
+            dragging = true
+            dragInput = inp
+            dragStart = inp.Position
+            startPos = targetFrame.Position
+        end
+    end)
+
+    UserInputService.InputChanged:Connect(function(inp)
+        if dragging and inp == dragInput then
+            local delta = inp.Position - dragStart
+            local newPos = UDim2.new(startPos.X.Scale, startPos.X.Offset + delta.X, startPos.Y.Scale, startPos.Y.Offset + delta.Y)
+            targetFrame.Position = newPos
+            if onMoved then onMoved(newPos) end
+        end
+    end)
+
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp == dragInput then
+            dragging = false
+            dragInput = nil
+        end
+    end)
+end
+
+local function udimToTable(u)
+    return { u.X.Scale, math.floor(u.X.Offset + 0.5), u.Y.Scale, math.floor(u.Y.Offset + 0.5) }
+end
+
+local function tableToUDim(t, fallback)
+    if type(t) == "table" and #t >= 4 then
+        return UDim2.new(t[1], t[2], t[3], t[4])
+    end
+    return UDim2.new(fallback[1], fallback[2], fallback[3], fallback[4])
+end
+
+--============================================================
+-- Notifications & Execution History
+--============================================================
+local toastQueue = {}
+local toastActive = false
+
+local function pushNotification(title, body, kind)
+    local stamp = os.date("%H:%M:%S")
+    local entry = string.format("[%s] %s: %s", stamp, tostring(title), tostring(body))
+    table.insert(state.notifications, 1, entry)
+    if #state.notifications > MAX_NOTIFS then
+        table.remove(state.notifications)
+    end
+    table.insert(toastQueue, { title = tostring(title), body = tostring(body), kind = kind or "info" })
+end
+
+local function pushHistory(sourceLabel, codeStr, okFlag, resultText)
+    local stamp = os.date("%H:%M:%S")
+    local status = okFlag and "OK" or "ERR"
+    local compactCode = tostring(codeStr or ""):gsub("\n", " ")
+    if #compactCode > 46 then
+        compactCode = string.sub(compactCode, 1, 46) .. "..."
+    end
+    local entry = string.format("[%s] [%s] (%s) %s -> %s", stamp, status, sourceLabel, compactCode, tostring(resultText or ""))
+    table.insert(state.execHistory, 1, entry)
+    if #state.execHistory > MAX_HISTORY then
+        table.remove(state.execHistory)
+    end
+end
+
+local function runLuaSnippet(codeStr, sourceLabel)
+    if type(codeStr) ~= "string" or codeStr:match("^%s*$") then
+        pushNotification(sourceLabel, "Пустой код для выполнения", "warn")
+        return false, "Empty code"
+    end
+    local fn, compileErr = loadstring(codeStr)
+    if not fn then
+        pushHistory(sourceLabel, codeStr, false, compileErr)
+        pushNotification(sourceLabel, "Ошибка синтаксиса: " .. tostring(compileErr), "err")
+        return false, tostring(compileErr)
+    end
+    local results = { pcall(fn) }
+    local ok = results[1]
+    if not ok then
+        local errMsg = tostring(results[2] or "Runtime error")
+        pushHistory(sourceLabel, codeStr, false, errMsg)
+        pushNotification(sourceLabel, "Ошибка выполнения: " .. errMsg, "err")
+        return false, errMsg
+    end
+    local formatted = {}
+    for i = 2, #results do
+        table.insert(formatted, tostring(results[i]))
+    end
+    local outStr = (#formatted > 0) and table.concat(formatted, ", ") or "nil"
+    pushHistory(sourceLabel, codeStr, true, outStr)
+    pushNotification(sourceLabel, "Успешно: " .. outStr, "ok")
+    return true, outStr
+end
+
+local function checkAutoUpdate()
+    local urlWithCacheBust = LOADER_URL .. "?t=" .. tostring(os.clock())
+    local okHttp, remoteCode = pcall(function()
+        return game:HttpGet(urlWithCacheBust, true)
+    end)
+    if okHttp and type(remoteCode) == "string" and #remoteCode > 100 then
+        pushNotification("Обновление", "Источник доступен (обход кэша активен)", "ok")
+    else
+        pushNotification("Обновление", "Локальная сборка v7.4 активна", "info")
+    end
+end
+
+--============================================================
+-- Config Storage (Save / Load / Delete / Reset / List)
+--============================================================
+local function ensureConfigStorage()
+    if type(makefolder) == "function" and type(isfolder) == "function" then
+        pcall(function()
+            if not isfolder(CONFIG_DIR) then makefolder(CONFIG_DIR) end
+        end)
+    end
+end
+
+local function getConfigPath(name)
+    local safe = tostring(name or "Default"):gsub("[^%w_%-]", "_")
+    if safe == "" then safe = "Default" end
+    return CONFIG_DIR .. "/" .. safe .. ".json"
+end
+
+local function refreshConfigList()
+    local names = { "Default" }
+    local seen = { Default = true }
+    if type(listfiles) == "function" and type(isfolder) == "function" then
+        local okF, isF = pcall(isfolder, CONFIG_DIR)
+        if okF and isF then
+            local okL, files = pcall(listfiles, CONFIG_DIR)
+            if okL and type(files) == "table" then
+                for _, fp in ipairs(files) do
+                    local base = tostring(fp):match("([^/\\]+)%.json$")
+                    if base and not seen[base] then
+                        seen[base] = true
+                        table.insert(names, base)
+                    end
+                end
+            end
+        end
+    end
+    if type(_G.AetherSuite_v7_MemoryConfigs) == "table" then
+        for k in pairs(_G.AetherSuite_v7_MemoryConfigs) do
+            if not seen[k] then
+                seen[k] = true
+                table.insert(names, k)
+            end
+        end
+    end
+    state.savedConfigNames = names
+end
+
+local function buildConfigPayload()
+    local selCopy = {}
+    for k, v in pairs(state.selectedEspPlayers) do
+        if v then selCopy[k] = true end
+    end
+    return {
+        version = "7.4",
+        lang = state.lang,
+        lightTheme = state.lightTheme,
+        menuWidth = state.menuWidth,
+        menuHeight = state.menuHeight,
+        openBtnWidth = state.openBtnWidth,
+        openBtnHeight = state.openBtnHeight,
+        uiTransparency = state.uiTransparency,
+        positions = state.positions,
+        flags = flags,
+        settings = {
+            aimProfile = settings.aimProfile,
+            aimFov = settings.aimFov,
+            aimSmoothness = settings.aimSmoothness,
+            aimPart = settings.aimPart,
+            aimMaxDistance = settings.aimMaxDistance,
+            circleTransparency = settings.circleTransparency,
+            crosshairStyle = settings.crosshairStyle,
+            crosshairSize = settings.crosshairSize,
+            maxDistance = settings.maxDistance,
+            espFillTransparency = settings.espFillTransparency,
+            espOutlineTransparency = settings.espOutlineTransparency,
+            radarSize = settings.radarSize,
+            radarRange = settings.radarRange,
+            flySpeed = settings.flySpeed,
+            refreshInterval = settings.refreshInterval
+        },
+        colors = {
+            Enemy = { COLORS.Enemy.R, COLORS.Enemy.G, COLORS.Enemy.B },
+            Ally = { COLORS.Ally.R, COLORS.Ally.G, COLORS.Ally.B },
+            NPC = { COLORS.NPC.R, COLORS.NPC.G, COLORS.NPC.B },
+            Selected = { COLORS.Selected.R, COLORS.Selected.G, COLORS.Selected.B },
+            FovCircle = { COLORS.FovCircle.R, COLORS.FovCircle.G, COLORS.FovCircle.B },
+            Crosshair = { COLORS.Crosshair.R, COLORS.Crosshair.G, COLORS.Crosshair.B }
+        },
+        selectedEspPlayers = selCopy
+    }
+end
+
+local function saveConfigByName(name)
+    local cfgName = tostring(name or state.activeConfigName or "Default")
+    if cfgName:match("^%s*$") then cfgName = "Default" end
+    state.activeConfigName = cfgName
+    local encoded = HttpService:JSONEncode(buildConfigPayload())
+    ensureConfigStorage()
+    if type(writefile) == "function" then
+        pcall(writefile, getConfigPath(cfgName), encoded)
+    end
+    _G.AetherSuite_v7_MemoryConfigs = _G.AetherSuite_v7_MemoryConfigs or {}
+    _G.AetherSuite_v7_MemoryConfigs[cfgName] = encoded
+    refreshConfigList()
+    pushNotification("Конфиги", "Сохранено: " .. cfgName, "ok")
+    return true
+end
+
+local function loadConfigByName(name)
+    local cfgName = tostring(name or state.activeConfigName or "Default")
+    local raw = nil
+    if type(isfile) == "function" and type(readfile) == "function" then
+        local path = getConfigPath(cfgName)
+        local okE, ex = pcall(isfile, path)
+        if okE and ex then
+            local okR, txt = pcall(readfile, path)
+            if okR then raw = txt end
+        end
+    end
+    if not raw and type(_G.AetherSuite_v7_MemoryConfigs) == "table" then
+        raw = _G.AetherSuite_v7_MemoryConfigs[cfgName]
+    end
+    if not raw then
+        pushNotification("Конфиги", "Конфиг не найден: " .. cfgName, "warn")
+        return false
+    end
+    local okD, data = pcall(function() return HttpService:JSONDecode(raw) end)
+    if not okD or type(data) ~= "table" then
+        pushNotification("Конфиги", "Ошибка чтения: " .. cfgName, "err")
+        return false
+    end
+
+    state.activeConfigName = cfgName
+    if data.lang == "ru" or data.lang == "en" then state.lang = data.lang end
+    if type(data.lightTheme) == "boolean" then state.lightTheme = data.lightTheme end
+    if type(data.menuWidth) == "number" then state.menuWidth = math.clamp(data.menuWidth, 340, 680) end
+    if type(data.menuHeight) == "number" then state.menuHeight = math.clamp(data.menuHeight, 320, 580) end
+    if type(data.openBtnWidth) == "number" then state.openBtnWidth = math.clamp(data.openBtnWidth, 96, 260) end
+    if type(data.openBtnHeight) == "number" then state.openBtnHeight = math.clamp(data.openBtnHeight, 28, 72) end
+    if type(data.uiTransparency) == "number" then state.uiTransparency = math.clamp(data.uiTransparency, 0, 0.55) end
+
+    if type(data.positions) == "table" then
+        for k, v in pairs(data.positions) do
+            if state.positions[k] and type(v) == "table" and #v >= 4 then
+                state.positions[k] = { v[1], v[2], v[3], v[4] }
+            end
+        end
+    end
+
+    if type(data.flags) == "table" then
+        for k, v in pairs(data.flags) do
+            if flags[k] ~= nil and type(v) == type(flags[k]) then flags[k] = v end
+        end
+    end
+    if type(data.settings) == "table" then
+        for k, v in pairs(data.settings) do
+            if settings[k] ~= nil and type(v) == type(settings[k]) then settings[k] = v end
+        end
+    end
+    if type(data.colors) == "table" then
+        for key, rgb in pairs(data.colors) do
+            if COLORS[key] and type(rgb) == "table" and #rgb >= 3 then
+                COLORS[key] = Color3.new(rgb[1], rgb[2], rgb[3])
+            end
+        end
+    end
+    if type(data.selectedEspPlayers) == "table" then
+        state.selectedEspPlayers = {}
+        for pName, isSel in pairs(data.selectedEspPlayers) do
+            if isSel then state.selectedEspPlayers[pName] = true end
+        end
+    end
+
+    scanDirty = true
+    applyTheme()
+    applyUiTransparency()
+    applySavedPositions()
+    applyWindowLayout()
+    rebuildNav()
+    rebuildContent()
+    pushNotification("Конфиги", "Загружено: " .. cfgName, "ok")
+    return true
+end
+
+local function deleteConfigByName(name)
+    local cfgName = tostring(name or "")
+    if cfgName == "" or cfgName == "Default" then
+        pushNotification("Конфиги", "Профиль Default удалить нельзя", "warn")
+        return false
+    end
+    if type(delfile) == "function" and type(isfile) == "function" then
+        local path = getConfigPath(cfgName)
+        local okE, ex = pcall(isfile, path)
+        if okE and ex then pcall(delfile, path) end
+    end
+    if type(_G.AetherSuite_v7_MemoryConfigs) == "table" then
+        _G.AetherSuite_v7_MemoryConfigs[cfgName] = nil
+    end
+    if state.activeConfigName == cfgName then
+        state.activeConfigName = "Default"
+    end
+    refreshConfigList()
+    pushNotification("Конфиги", "Удалено: " .. cfgName, "info")
+    return true
+end
+
+local function resetAllPositions()
+    for k, v in pairs(DEFAULT_POSITIONS) do
+        state.positions[k] = { table.unpack(v) }
+    end
+    state.openBtnWidth = 152
+    state.openBtnHeight = 40
+    state.menuWidth = 570
+    state.menuHeight = 450
+    applySavedPositions()
+    applyWindowLayout()
+    pushNotification("Расположение", "Все окна и индикаторы возвращены на место", "ok")
+end
+
+local function resetAllSettings()
+    flags.aimbotEnabled = false
+    flags.aimShowFov = true
+    flags.aimVisibleOnly = true
+    flags.aimTeamCheck = true
+    flags.aimNpcTargets = false
+    flags.aimSelectedOnly = false
+
+    flags.espEnabled = true
+    flags.killEffectsEnabled = true
+    flags.box2d = true
+    flags.box3d = false
+    flags.radarEsp = true
+    flags.headDot = true
+    flags.snaplines = false
+    flags.tracers = false
+    flags.healthBar = true
+    flags.distanceEsp = true
+    flags.nameEsp = true
+    flags.skeletonEsp = true
+    flags.teamCheck = true
+    flags.hideTeammates = false
+    flags.selectedPlayersOnly = false
+    flags.npcEspEnabled = true
+    flags.npcOnlyMode = false
+    flags.crosshairEnabled = true
+    flags.uiIndicators = true
+    flags.telemetryHud = true
+
+    settings.aimProfile = "Balanced"
+    settings.aimFov = 120
+    settings.aimSmoothness = 0.22
+    settings.aimPart = "Head"
+    settings.aimMaxDistance = 450
+    settings.circleTransparency = 0.35
+    settings.crosshairStyle = "Cross"
+    settings.crosshairSize = 14
+    settings.maxDistance = 1200
+    settings.espFillTransparency = 0.90
+    settings.espOutlineTransparency = 0.15
+    settings.radarSize = 116
+    settings.radarRange = 220
+
+    COLORS.FovCircle = Color3.fromRGB(145, 91, 255)
+    COLORS.Crosshair = Color3.fromRGB(64, 232, 158)
+
+    resetAllPositions()
+    scanDirty = true
+    applyTheme()
+    applyUiTransparency()
+    rebuildContent()
+    pushNotification("Сброс настроек", "Все настройки возвращены к стандартным", "ok")
+end
+
+--============================================================
+-- World / Team / Line-of-Sight Helpers
+--============================================================
+local function isOwnTestPlace()
+    if RunService:IsStudio() then return true end
+    if game.CreatorId and game.CreatorId > 0 and LocalPlayer.UserId == game.CreatorId then
+        return true
+    end
+    if settings.allowedTestPlaceIds[game.PlaceId] == true then return true end
+    local lowerName = string.lower(game.Name or "")
+    if string.find(lowerName, "test", 1, true) or string.find(lowerName, "sandbox", 1, true) then
+        return true
+    end
+    return false
+end
+
+local function isTeammate(player)
+    if not player or player == LocalPlayer then return true end
+    if not LocalPlayer.Neutral and not player.Neutral then
+        if LocalPlayer.Team and player.Team then return LocalPlayer.Team == player.Team end
+        if LocalPlayer.TeamColor and player.TeamColor then return LocalPlayer.TeamColor == player.TeamColor end
+    end
+    return false
+end
+
+local function getCharacterRoot(model, humanoid)
+    return model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("UpperTorso")
+        or model:FindFirstChild("Torso")
+        or model:FindFirstChild("Head")
+        or (humanoid and humanoid.RootPart)
+end
+
+local function getModelHumanoidAndRoot(model)
+    if not model or not model.Parent or not model:IsA("Model") then return nil, nil end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil, nil end
+    local root = getCharacterRoot(model, hum)
+    if not root then return nil, nil end
+    return hum, root
+end
+
+local function getAimPart(model, root)
+    local part = model:FindFirstChild(settings.aimPart)
+    if part and part:IsA("BasePart") then return part end
+    local head = model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head end
+    return root
+end
+
+local function hasClearLineOfSight(camPos, targetPos, targetModel, myChar)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignoreList = {}
+    if myChar then table.insert(ignoreList, myChar) end
+    params.FilterDescendantsInstances = ignoreList
+
+    local dir = targetPos - camPos
+    if dir.Magnitude <= 0.1 then return true end
+    local result = Workspace:Raycast(camPos, dir, params)
+    if not result then return true end
+    return result.Instance and result.Instance:IsDescendantOf(targetModel)
+end
+
+--============================================================
+-- ScreenGui & Modern Theme System
+--============================================================
+local existingGui = PlayerGui:FindFirstChild("AetherSuite_v7_Gui")
+if existingGui then existingGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "AetherSuite_v7_Gui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 1200
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+local function getPalette()
+    if state.lightTheme then
+        return {
+            bg = Color3.fromRGB(242, 244, 252),
+            panel = Color3.fromRGB(255, 255, 255),
+            card = Color3.fromRGB(230, 234, 248),
+            cardHover = Color3.fromRGB(218, 224, 244),
+            cardOn = Color3.fromRGB(205, 244, 226),
+            line = Color3.fromRGB(180, 188, 218),
+            text = Color3.fromRGB(20, 24, 38),
+            muted = Color3.fromRGB(92, 98, 126),
+            accent = Color3.fromRGB(114, 72, 236),
+            accentSoft = Color3.fromRGB(224, 216, 255),
+            on = Color3.fromRGB(24, 174, 118),
+            off = Color3.fromRGB(134, 140, 162),
+            danger = Color3.fromRGB(224, 68, 94)
+        }
+    end
+    return {
+        bg = Color3.fromRGB(12, 13, 21),
+        panel = Color3.fromRGB(19, 20, 32),
+        card = Color3.fromRGB(27, 29, 44),
+        cardHover = Color3.fromRGB(36, 39, 60),
+        cardOn = Color3.fromRGB(22, 52, 46),
+        line = Color3.fromRGB(54, 52, 78),
+        text = Color3.fromRGB(246, 244, 255),
+        muted = Color3.fromRGB(148, 146, 174),
+        accent = Color3.fromRGB(142, 92, 255),
+        accentSoft = Color3.fromRGB(48, 40, 78),
+        on = Color3.fromRGB(68, 214, 148),
+        off = Color3.fromRGB(88, 86, 110),
+        danger = Color3.fromRGB(240, 86, 108)
+    }
+end
+
+--============================================================
+-- Lightweight Pooled Kill Effects (Banner + Ring + Sparks)
+--============================================================
+local KillFxLayer = Instance.new("Frame")
+KillFxLayer.Name = "KillFxLayer"
+KillFxLayer.Size = UDim2.fromScale(1, 1)
+KillFxLayer.BackgroundTransparency = 1
+KillFxLayer.ZIndex = 85
+KillFxLayer.Parent = ScreenGui
+
+local KillBanner = Instance.new("Frame")
+KillBanner.Name = "KillBanner"
+KillBanner.AnchorPoint = Vector2.new(0.5, 0)
+KillBanner.Position = UDim2.new(0.5, 0, 0.14, 0)
+KillBanner.Size = UDim2.fromOffset(276, 48)
+KillBanner.BackgroundColor3 = Color3.fromRGB(20, 18, 34)
+KillBanner.BackgroundTransparency = 0.12
+KillBanner.Visible = false
+KillBanner.ZIndex = 88
+KillBanner.Parent = KillFxLayer
+Instance.new("UICorner", KillBanner).CornerRadius = UDim.new(0, 12)
+local KillBannerStroke = Instance.new("UIStroke", KillBanner)
+KillBannerStroke.Color = COLORS.KillAccent
+KillBannerStroke.Thickness = 1.6
+
+local KillTitleLbl = Instance.new("TextLabel")
+KillTitleLbl.Size = UDim2.new(1, -16, 0, 20)
+KillTitleLbl.Position = UDim2.fromOffset(8, 5)
+KillTitleLbl.BackgroundTransparency = 1
+KillTitleLbl.Font = Enum.Font.GothamBold
+KillTitleLbl.TextSize = 12
+KillTitleLbl.TextColor3 = COLORS.KillAccent
+KillTitleLbl.Text = "✦ ЦЕЛЬ УСТРАНЕНА"
+KillTitleLbl.ZIndex = 89
+KillTitleLbl.Parent = KillBanner
+
+local KillSubLbl = Instance.new("TextLabel")
+KillSubLbl.Size = UDim2.new(1, -16, 0, 18)
+KillSubLbl.Position = UDim2.fromOffset(8, 24)
+KillSubLbl.BackgroundTransparency = 1
+KillSubLbl.Font = Enum.Font.GothamBold
+KillSubLbl.TextSize = 11
+KillSubLbl.TextColor3 = Color3.fromRGB(246, 244, 255)
+KillSubLbl.Text = "Убийств: 0"
+KillSubLbl.ZIndex = 89
+KillSubLbl.Parent = KillBanner
+
+local ShockRing = Instance.new("Frame")
+ShockRing.Name = "KillShockRing"
+ShockRing.AnchorPoint = Vector2.new(0.5, 0.5)
+ShockRing.Size = UDim2.fromOffset(18, 18)
+ShockRing.BackgroundTransparency = 1
+ShockRing.Visible = false
+ShockRing.ZIndex = 86
+ShockRing.Parent = KillFxLayer
+Instance.new("UICorner", ShockRing).CornerRadius = UDim.new(1, 0)
+local ShockStroke = Instance.new("UIStroke", ShockRing)
+ShockStroke.Color = COLORS.KillAccent
+ShockStroke.Thickness = 2
+
+local burstRays = {}
+for i = 1, 8 do
+    local ray = Instance.new("Frame")
+    ray.AnchorPoint = Vector2.new(0.5, 0.5)
+    ray.Size = UDim2.fromOffset(14, 2.5)
+    ray.BackgroundColor3 = (i % 2 == 0) and COLORS.KillAccent or Color3.fromRGB(112, 242, 196)
+    ray.BorderSizePixel = 0
+    ray.Rotation = (i - 1) * 45
+    ray.Visible = false
+    ray.ZIndex = 87
+    ray.Parent = KillFxLayer
+    Instance.new("UICorner", ray).CornerRadius = UDim.new(1, 0)
+    burstRays[i] = ray
+end
+
+local killAnimToken = 0
+
+playKillEffect = function(victimLabel, worldPos)
+    if not flags.killEffectsEnabled or not alive then return end
+    local now = os.clock()
+    if (now - lastKillStamp) < KILL_COOLDOWN then return end
+    lastKillStamp = now
+    killAnimToken += 1
+    local myToken = killAnimToken
+
+    state.killCount += 1
+    KillTitleLbl.Text = "✦ УСТРАНЕНО: " .. tostring(victimLabel or "Цель")
+    KillSubLbl.Text = string.format("Серия убийств: %d", state.killCount)
+    KillBanner.Visible = true
+    KillBanner.Size = UDim2.fromOffset(220, 42)
+    KillBanner.Position = UDim2.new(0.5, 0, 0.13, 0)
+
+    TweenService:Create(KillBanner, TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(286, 48),
+        Position = UDim2.new(0.5, 0, 0.145, 0)
+    }):Play()
+
+    local cam = Workspace.CurrentCamera
+    local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+    local origin2D = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    if cam and typeof(worldPos) == "Vector3" then
+        local sp, onS = cam:WorldToViewportPoint(worldPos)
+        if onS and sp.Z > 0 then
+            origin2D = Vector2.new(math.clamp(sp.X, 60, vp.X - 60), math.clamp(sp.Y, 60, vp.Y - 60))
+        end
+    end
+
+    ShockRing.Position = UDim2.fromOffset(origin2D.X, origin2D.Y)
+    ShockRing.Size = UDim2.fromOffset(16, 16)
+    ShockStroke.Transparency = 0.05
+    ShockRing.Visible = true
+    TweenService:Create(ShockRing, TweenInfo.new(0.38, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), {
+        Size = UDim2.fromOffset(132, 132)
+    }):Play()
+    TweenService:Create(ShockStroke, TweenInfo.new(0.38, Enum.EasingStyle.Quad, Enum.EasingDirection.Out), {
+        Transparency = 1
+    }):Play()
+
+    for i, ray in ipairs(burstRays) do
+        local rad = math.rad((i - 1) * 45)
+        local dir = Vector2.new(math.cos(rad), math.sin(rad))
+        ray.Position = UDim2.fromOffset(origin2D.X + dir.X * 14, origin2D.Y + dir.Y * 14)
+        ray.Size = UDim2.fromOffset(16, 2.5)
+        ray.Visible = true
+        TweenService:Create(ray, TweenInfo.new(0.34, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Position = UDim2.fromOffset(origin2D.X + dir.X * 68, origin2D.Y + dir.Y * 68),
+            Size = UDim2.fromOffset(5, 2)
+        }):Play()
+    end
+
+    task.delay(0.42, function()
+        if myToken ~= killAnimToken or not alive then return end
+        ShockRing.Visible = false
+        for _, ray in ipairs(burstRays) do ray.Visible = false end
+    end)
+
+    task.delay(1.15, function()
+        if myToken ~= killAnimToken or not alive then return end
+        local hideTw = TweenService:Create(KillBanner, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), {
+            Position = UDim2.new(0.5, 0, 0.11, 0),
+            Size = UDim2.fromOffset(230, 38)
+        })
+        hideTw:Play()
+        hideTw.Completed:Wait()
+        if myToken == killAnimToken then KillBanner.Visible = false end
+    end)
+end
+
+-- Toast Banner
+local ToastBanner = Instance.new("Frame")
+ToastBanner.Name = "ToastBanner"
+ToastBanner.AnchorPoint = Vector2.new(0.5, 0)
+ToastBanner.Position = UDim2.new(0.5, 0, 0, -70)
+ToastBanner.Size = UDim2.fromOffset(330, 48)
+ToastBanner.ZIndex = 95
+ToastBanner.Visible = false
+ToastBanner.Parent = ScreenGui
+Instance.new("UICorner", ToastBanner).CornerRadius = UDim.new(0, 12)
+local ToastStroke = Instance.new("UIStroke", ToastBanner)
+ToastStroke.Thickness = 1.4
+
+local ToastTitle = Instance.new("TextLabel")
+ToastTitle.Size = UDim2.new(1, -18, 0, 18)
+ToastTitle.Position = UDim2.fromOffset(10, 5)
+ToastTitle.BackgroundTransparency = 1
+ToastTitle.Font = Enum.Font.GothamBold
+ToastTitle.TextSize = 12
+ToastTitle.TextXAlignment = Enum.TextXAlignment.Left
+ToastTitle.ZIndex = 96
+ToastTitle.Parent = ToastBanner
+
+local ToastBody = Instance.new("TextLabel")
+ToastBody.Size = UDim2.new(1, -18, 0, 18)
+ToastBody.Position = UDim2.fromOffset(10, 23)
+ToastBody.BackgroundTransparency = 1
+ToastBody.Font = Enum.Font.Gotham
+ToastBody.TextSize = 11
+ToastBody.TextXAlignment = Enum.TextXAlignment.Left
+ToastBody.TextTruncate = Enum.TextTruncate.AtEnd
+ToastBody.ZIndex = 96
+ToastBody.Parent = ToastBanner
+
+task.spawn(function()
+    while alive do
+        if not toastActive and #toastQueue > 0 then
+            toastActive = true
+            local item = table.remove(toastQueue, 1)
+            local pal = getPalette()
+            ToastBanner.BackgroundColor3 = pal.panel
+            ToastStroke.Color = (item.kind == "err") and pal.danger or ((item.kind == "ok") and pal.on or pal.accent)
+            ToastTitle.TextColor3 = ToastStroke.Color
+            ToastBody.TextColor3 = pal.text
+            ToastTitle.Text = item.title
+            ToastBody.Text = item.body
+            ToastBanner.Visible = true
+
+            local inTw = TweenService:Create(ToastBanner, TweenInfo.new(0.24, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+                Position = UDim2.new(0.5, 0, 0, 36)
+            })
+            inTw:Play()
+            inTw.Completed:Wait()
+            task.wait(1.6)
+            local outTw = TweenService:Create(ToastBanner, TweenInfo.new(0.2, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+                Position = UDim2.new(0.5, 0, 0, -70)
+            })
+            outTw:Play()
+            outTw.Completed:Wait()
+            ToastBanner.Visible = false
+            toastActive = false
+        else
+            task.wait(0.15)
+        end
+    end
+end)
+
+--============================================================
+-- Visual Layer: FOV Circle, Crosshair, ESP, Radar & Draggable HUDs
+--============================================================
+local EspLayer = Instance.new("Frame")
+EspLayer.Name = "EspLayer"
+EspLayer.Size = UDim2.fromScale(1, 1)
+EspLayer.BackgroundTransparency = 1
+EspLayer.ZIndex = 6
+EspLayer.Parent = ScreenGui
+
+local FovCircle = Instance.new("Frame")
+FovCircle.Name = "FovCircle"
+FovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FovCircle.Position = UDim2.fromScale(0.5, 0.5)
+FovCircle.Size = UDim2.fromOffset(settings.aimFov * 2, settings.aimFov * 2)
+FovCircle.BackgroundTransparency = 1
+FovCircle.Visible = false
+FovCircle.ZIndex = 7
+FovCircle.Parent = ScreenGui
+Instance.new("UICorner", FovCircle).CornerRadius = UDim.new(1, 0)
+local FovStroke = Instance.new("UIStroke", FovCircle)
+FovStroke.Thickness = 1.5
+FovStroke.Color = COLORS.FovCircle
+FovStroke.Transparency = settings.circleTransparency
+
+local CrosshairHolder = Instance.new("Frame")
+CrosshairHolder.Name = "CrosshairHolder"
+CrosshairHolder.AnchorPoint = Vector2.new(0.5, 0.5)
+CrosshairHolder.Position = UDim2.fromScale(0.5, 0.5)
+CrosshairHolder.Size = UDim2.fromOffset(64, 64)
+CrosshairHolder.BackgroundTransparency = 1
+CrosshairHolder.Visible = false
+CrosshairHolder.ZIndex = 12
+CrosshairHolder.Parent = ScreenGui
+
+local chTop = Instance.new("Frame"); chTop.AnchorPoint = Vector2.new(0.5, 1); chTop.BorderSizePixel = 0; chTop.Parent = CrosshairHolder
+local chBottom = Instance.new("Frame"); chBottom.AnchorPoint = Vector2.new(0.5, 0); chBottom.BorderSizePixel = 0; chBottom.Parent = CrosshairHolder
+local chLeft = Instance.new("Frame"); chLeft.AnchorPoint = Vector2.new(1, 0.5); chLeft.BorderSizePixel = 0; chLeft.Parent = CrosshairHolder
+local chRight = Instance.new("Frame"); chRight.AnchorPoint = Vector2.new(0, 0.5); chRight.BorderSizePixel = 0; chRight.Parent = CrosshairHolder
+local chCenterDot = Instance.new("Frame"); chCenterDot.AnchorPoint = Vector2.new(0.5, 0.5); chCenterDot.Position = UDim2.fromScale(0.5, 0.5); chCenterDot.BorderSizePixel = 0; chCenterDot.Parent = CrosshairHolder
+Instance.new("UICorner", chCenterDot).CornerRadius = UDim.new(1, 0)
+
+local function updateCrosshairVisual(vp)
+    if not flags.crosshairEnabled then CrosshairHolder.Visible = false; return end
+    CrosshairHolder.Visible = true
+    CrosshairHolder.Position = UDim2.fromOffset(vp.X * 0.5, vp.Y * 0.5)
+    local sz = settings.crosshairSize
+    local col = COLORS.Crosshair
+    chTop.BackgroundColor3 = col; chBottom.BackgroundColor3 = col; chLeft.BackgroundColor3 = col; chRight.BackgroundColor3 = col; chCenterDot.BackgroundColor3 = col
+
+    if settings.crosshairStyle == "Dot" then
+        chTop.Visible = false; chBottom.Visible = false; chLeft.Visible = false; chRight.Visible = false
+        chCenterDot.Visible = true
+        local dSz = math.clamp(math.floor(sz * 0.45), 4, 14)
+        chCenterDot.Size = UDim2.fromOffset(dSz, dSz)
+    elseif settings.crosshairStyle == "Plus" then
+        chTop.Visible = true; chBottom.Visible = true; chLeft.Visible = true; chRight.Visible = true
+        chCenterDot.Visible = false
+        chTop.Size = UDim2.fromOffset(2, sz); chTop.Position = UDim2.new(0.5, 0, 0.5, 0)
+        chBottom.Size = UDim2.fromOffset(2, sz); chBottom.Position = UDim2.new(0.5, 0, 0.5, 0)
+        chLeft.Size = UDim2.fromOffset(sz, 2); chLeft.Position = UDim2.new(0.5, 0, 0.5, 0)
+        chRight.Size = UDim2.fromOffset(sz, 2); chRight.Position = UDim2.new(0.5, 0, 0.5, 0)
+    else
+        chTop.Visible = true; chBottom.Visible = true; chLeft.Visible = true; chRight.Visible = true
+        chCenterDot.Visible = true; chCenterDot.Size = UDim2.fromOffset(3, 3)
+        local gap = 4
+        chTop.Size = UDim2.fromOffset(2, sz); chTop.Position = UDim2.new(0.5, 0, 0.5, -gap)
+        chBottom.Size = UDim2.fromOffset(2, sz); chBottom.Position = UDim2.new(0.5, 0, 0.5, gap)
+        chLeft.Size = UDim2.fromOffset(sz, 2); chLeft.Position = UDim2.new(0.5, -gap, 0.5, 0)
+        chRight.Size = UDim2.fromOffset(sz, 2); chRight.Position = UDim2.new(0.5, gap, 0.5, 0)
+    end
+end
+
+-- Draggable Radar
+local RadarFrame = Instance.new("Frame")
+RadarFrame.Name = "RadarFrame"
+RadarFrame.Size = UDim2.fromOffset(settings.radarSize, settings.radarSize)
+RadarFrame.Position = tableToUDim(state.positions.radar, DEFAULT_POSITIONS.radar)
+RadarFrame.BackgroundColor3 = Color3.fromRGB(14, 17, 28)
+RadarFrame.BackgroundTransparency = 0.20
+RadarFrame.Active = true
+RadarFrame.Visible = false
+RadarFrame.ZIndex = 14
+RadarFrame.Parent = ScreenGui
+Instance.new("UICorner", RadarFrame).CornerRadius = UDim.new(1, 0)
+local RadarStroke = Instance.new("UIStroke", RadarFrame)
+RadarStroke.Color = Color3.fromRGB(142, 92, 255)
+RadarStroke.Thickness = 1.6
+
+local RadarCrossH = Instance.new("Frame")
+RadarCrossH.Size = UDim2.new(1, -12, 0, 1); RadarCrossH.Position = UDim2.new(0, 6, 0.5, 0)
+RadarCrossH.BackgroundColor3 = Color3.fromRGB(120, 134, 195); RadarCrossH.BackgroundTransparency = 0.55; RadarCrossH.BorderSizePixel = 0; RadarCrossH.ZIndex = 15; RadarCrossH.Parent = RadarFrame
+local RadarCrossV = Instance.new("Frame")
+RadarCrossV.Size = UDim2.new(0, 1, 1, -12); RadarCrossV.Position = UDim2.new(0.5, 0, 0, 6)
+RadarCrossV.BackgroundColor3 = Color3.fromRGB(120, 134, 195); RadarCrossV.BackgroundTransparency = 0.55; RadarCrossV.BorderSizePixel = 0; RadarCrossV.ZIndex = 15; RadarCrossV.Parent = RadarFrame
+local RadarSelfDot = Instance.new("Frame")
+RadarSelfDot.AnchorPoint = Vector2.new(0.5, 0.5); RadarSelfDot.Position = UDim2.fromScale(0.5, 0.5); RadarSelfDot.Size = UDim2.fromOffset(7, 7)
+RadarSelfDot.BackgroundColor3 = Color3.new(1, 1, 1); RadarSelfDot.BorderSizePixel = 0; RadarSelfDot.ZIndex = 18; RadarSelfDot.Parent = RadarFrame
+Instance.new("UICorner", RadarSelfDot).CornerRadius = UDim.new(1, 0)
+
+makeDraggable(RadarFrame, RadarFrame, function(pos) state.positions.radar = udimToTable(pos) end)
+
+local radarDots = {}
+local function getRadarDot(idx)
+    if radarDots[idx] then return radarDots[idx] end
+    local dot = Instance.new("Frame")
+    dot.AnchorPoint = Vector2.new(0.5, 0.5); dot.Size = UDim2.fromOffset(6, 6); dot.BorderSizePixel = 0; dot.Visible = false; dot.ZIndex = 17; dot.Parent = RadarFrame
+    Instance.new("UICorner", dot).CornerRadius = UDim.new(1, 0)
+    radarDots[idx] = dot
+    return dot
+end
+
+-- Draggable Movement Banner (Скорость / Прыжок)
+local MoveBanner = Instance.new("Frame")
+MoveBanner.Name = "MoveBanner"
+MoveBanner.Position = tableToUDim(state.positions.moveHud, DEFAULT_POSITIONS.moveHud)
+MoveBanner.Size = UDim2.fromOffset(296, 28)
+MoveBanner.BackgroundColor3 = Color3.fromRGB(16, 19, 32)
+MoveBanner.BackgroundTransparency = 0.22
+MoveBanner.Active = true
+MoveBanner.Visible = false
+MoveBanner.ZIndex = 16
+MoveBanner.Parent = ScreenGui
+Instance.new("UICorner", MoveBanner).CornerRadius = UDim.new(0, 9)
+local MoveStroke = Instance.new("UIStroke", MoveBanner)
+MoveStroke.Thickness = 1.2
+MoveStroke.Color = Color3.fromRGB(72, 214, 152)
+
+local MoveText = Instance.new("TextLabel")
+MoveText.Size = UDim2.new(1, -12, 1, 0)
+MoveText.Position = UDim2.fromOffset(6, 0)
+MoveText.BackgroundTransparency = 1
+MoveText.Font = Enum.Font.GothamBold
+MoveText.TextSize = 11
+MoveText.TextColor3 = Color3.fromRGB(118, 245, 190)
+MoveText.Text = "Скорость: 0.0  |  Прыжок: 0.0 м"
+MoveText.ZIndex = 17
+MoveText.Parent = MoveBanner
+
+makeDraggable(MoveBanner, MoveBanner, function(pos) state.positions.moveHud = udimToTable(pos) end)
+
+-- Draggable Telemetry Banner (FPS / Пинг / Игроки / Аим)
+local TelemetryBanner = Instance.new("Frame")
+TelemetryBanner.Name = "TelemetryBanner"
+TelemetryBanner.Position = tableToUDim(state.positions.telemetry, DEFAULT_POSITIONS.telemetry)
+TelemetryBanner.Size = UDim2.fromOffset(396, 28)
+TelemetryBanner.BackgroundColor3 = Color3.fromRGB(16, 19, 32)
+TelemetryBanner.BackgroundTransparency = 0.22
+TelemetryBanner.Active = true
+TelemetryBanner.Visible = true
+TelemetryBanner.ZIndex = 16
+TelemetryBanner.Parent = ScreenGui
+Instance.new("UICorner", TelemetryBanner).CornerRadius = UDim.new(0, 9)
+local TelemetryStroke = Instance.new("UIStroke", TelemetryBanner)
+TelemetryStroke.Thickness = 1.2
+TelemetryStroke.Color = Color3.fromRGB(142, 92, 255)
+
+local TelemetryText = Instance.new("TextLabel")
+TelemetryText.Size = UDim2.new(1, -14, 1, 0)
+TelemetryText.Position = UDim2.fromOffset(7, 0)
+TelemetryText.BackgroundTransparency = 1
+TelemetryText.Font = Enum.Font.GothamBold
+TelemetryText.TextSize = 11
+TelemetryText.TextColor3 = Color3.fromRGB(228, 232, 255)
+TelemetryText.Text = "FPS: 60 | Пинг: 0 мс | Игроки: 0/0 | Аимбот: ВЫКЛ"
+TelemetryText.ZIndex = 17
+TelemetryText.Parent = TelemetryBanner
+
+makeDraggable(TelemetryBanner, TelemetryBanner, function(pos) state.positions.telemetry = udimToTable(pos) end)
+
+--============================================================
+-- ESP Drawing & Kill Detection Helpers
+--============================================================
+local function attachKillWatcher(model, humanoid, root, player, isNpc)
+    if not humanoid or trackedHumanoids[humanoid] then return end
+    trackedHumanoids[humanoid] = true
+    local fired = false
+    local conn
+    conn = humanoid.Died:Connect(function()
+        if fired or not alive then return end
+        fired = true
+        if conn then pcall(function() conn:Disconnect() end) end
+        if not flags.killEffectsEnabled then return end
+
+        local myChar = LocalPlayer.Character
+        local myRoot = myChar and getCharacterRoot(myChar, myChar:FindFirstChildOfClass("Humanoid"))
+        local pos = root and root.Parent and root.Position or nil
+        local nearOrInView = true
+        if myRoot and pos then
+            nearOrInView = (pos - myRoot.Position).Magnitude <= 350
+        end
+        if nearOrInView then
+            local label = isNpc and ("[NPC] " .. tostring(model and model.Name or "Bot"))
+                or (player and (player.DisplayName .. " (@" .. player.Name .. ")") or tostring(model and model.Name or "Target"))
+            playKillEffect(label, pos)
+        end
+    end)
+    connections[#connections + 1] = conn
+end
+
+local function makeSegment(parent, zIdx)
+    local seg = Instance.new("Frame")
+    seg.AnchorPoint = Vector2.new(0.5, 0.5); seg.BorderSizePixel = 0; seg.Visible = false; seg.ZIndex = zIdx or 8; seg.Parent = parent
+    return seg
+end
+
+local function drawSegment(seg, a, b, col, thickness)
+    local diff = b - a
+    local dist = diff.Magnitude
+    if dist < 2 then seg.Visible = false; return end
+    local mid = (a + b) * 0.5
+    seg.Visible = true
+    seg.Size = UDim2.fromOffset(dist, thickness or 1.4)
+    seg.Position = UDim2.fromOffset(mid.X, mid.Y)
+    seg.Rotation = math.deg(math.atan2(diff.Y, diff.X))
+    seg.BackgroundColor3 = col
+end
+
+local SKELETON_LINKS = {
+    { "Head", "UpperTorso" }, { "Head", "Torso" },
+    { "UpperTorso", "LowerTorso" },
+    { "UpperTorso", "LeftUpperArm" }, { "LeftUpperArm", "LeftLowerArm" }, { "LeftLowerArm", "LeftHand" },
+    { "UpperTorso", "RightUpperArm" }, { "RightUpperArm", "RightLowerArm" }, { "RightLowerArm", "RightHand" },
+    { "LowerTorso", "LeftUpperLeg" }, { "LeftUpperLeg", "LeftLowerLeg" }, { "LeftLowerLeg", "LeftFoot" },
+    { "LowerTorso", "RightUpperLeg" }, { "RightUpperLeg", "RightLowerLeg" }, { "RightLowerLeg", "RightFoot" },
+    { "Torso", "Left Arm" }, { "Torso", "Right Arm" }, { "Torso", "Left Leg" }, { "Torso", "Right Leg" }
+}
+
+local function createTargetOverlay(model)
+    local holder = Instance.new("Frame"); holder.Size = UDim2.fromScale(1, 1); holder.BackgroundTransparency = 1; holder.Visible = false; holder.Parent = EspLayer
+    local box2d = Instance.new("Frame"); box2d.BackgroundTransparency = 0.92; box2d.BorderSizePixel = 0; box2d.Visible = false; box2d.ZIndex = 8; box2d.Parent = holder
+    local boxStroke = Instance.new("UIStroke", box2d); boxStroke.Thickness = 1.4
+
+    local hpBack = Instance.new("Frame"); hpBack.BackgroundColor3 = Color3.fromRGB(16, 18, 28); hpBack.BorderSizePixel = 0; hpBack.Visible = false; hpBack.ZIndex = 9; hpBack.Parent = holder
+    local hpFill = Instance.new("Frame"); hpFill.AnchorPoint = Vector2.new(0, 1); hpFill.Position = UDim2.new(0, 0, 1, 0); hpFill.Size = UDim2.new(1, 0, 1, 0); hpFill.BorderSizePixel = 0; hpFill.ZIndex = 10; hpFill.Parent = hpBack
+
+    local nameLbl = Instance.new("TextLabel"); nameLbl.BackgroundTransparency = 1; nameLbl.Size = UDim2.fromOffset(240, 16); nameLbl.Font = Enum.Font.GothamBold; nameLbl.TextSize = 11; nameLbl.TextStrokeTransparency = 0.15; nameLbl.Visible = false; nameLbl.ZIndex = 11; nameLbl.Parent = holder
+    local distLbl = Instance.new("TextLabel"); distLbl.BackgroundTransparency = 1; distLbl.Size = UDim2.fromOffset(240, 14); distLbl.Font = Enum.Font.GothamBold; distLbl.TextSize = 10; distLbl.TextColor3 = Color3.fromRGB(235, 238, 252); distLbl.TextStrokeTransparency = 0.15; distLbl.Visible = false; distLbl.ZIndex = 11; distLbl.Parent = holder
+
+    local headDot = Instance.new("Frame"); headDot.AnchorPoint = Vector2.new(0.5, 0.5); headDot.Size = UDim2.fromOffset(7, 7); headDot.BorderSizePixel = 0; headDot.Visible = false; headDot.ZIndex = 12; headDot.Parent = holder
+    Instance.new("UICorner", headDot).CornerRadius = UDim.new(1, 0)
+
+    local snapline = makeSegment(holder, 7)
+    local tracer = makeSegment(holder, 7)
+    local box3dEdges = {}; for i = 1, 12 do box3dEdges[i] = makeSegment(holder, 8) end
+    local bones = {}; for i = 1, #SKELETON_LINKS do bones[i] = makeSegment(holder, 8) end
+
+    local hl = Instance.new("Highlight"); hl.FillTransparency = settings.espFillTransparency; hl.OutlineTransparency = settings.espOutlineTransparency; hl.DepthMode = Enum.HighlightDepthMode.AlwaysOnTop; hl.Enabled = false; hl.Adornee = model; hl.Parent = ScreenGui
+    return { holder = holder, box2d = box2d, boxStroke = boxStroke, hpBack = hpBack, hpFill = hpFill, nameLbl = nameLbl, distLbl = distLbl, headDot = headDot, snapline = snapline, tracer = tracer, box3dEdges = box3dEdges, bones = bones, hl = hl }
+end
+
+local function destroyTargetOverlay(model)
+    local ov = overlays[model]; if not ov then return end
+    pcall(function() ov.holder:Destroy() end)
+    pcall(function() ov.hl:Destroy() end)
+    overlays[model] = nil
+end
+
+local function hideTargetOverlay(ov)
+    if not ov then return end
+    ov.holder.Visible = false; ov.box2d.Visible = false; ov.hpBack.Visible = false; ov.nameLbl.Visible = false; ov.distLbl.Visible = false; ov.headDot.Visible = false; ov.snapline.Visible = false; ov.tracer.Visible = false; ov.hl.Enabled = false
+    for _, e in ipairs(ov.box3dEdges) do e.Visible = false end
+    for _, b in ipairs(ov.bones) do b.Visible = false end
+end
+
+local function scanTargets(force)
+    local now = os.clock()
+    if not force and (now - lastScan) < 0.25 then return end
+    local seenModels, list = {}, {}
+
+    if not flags.npcOnlyMode then
+        for _, plr in ipairs(Players:GetPlayers()) do
+            if plr ~= LocalPlayer and plr.Character then
+                local hum, root = getModelHumanoidAndRoot(plr.Character)
+                if hum and root then
+                    attachKillWatcher(plr.Character, hum, root, plr, false)
+                    table.insert(list, { model = plr.Character, humanoid = hum, root = root, player = plr, isNpc = false })
+                    seenModels[plr.Character] = true
+                end
+            end
+        end
+    end
+
+    if flags.npcEspEnabled or flags.npcOnlyMode or flags.aimNpcTargets then
+        for _, inst in ipairs(Workspace:GetDescendants()) do
+            if inst:IsA("Model") and not seenModels[inst] and not Players:GetPlayerFromCharacter(inst) then
+                local hum, root = getModelHumanoidAndRoot(inst)
+                if hum and root then
+                    attachKillWatcher(inst, hum, root, nil, true)
+                    table.insert(list, { model = inst, humanoid = hum, root = root, player = nil, isNpc = true })
+                    seenModels[inst] = true
+                end
+            end
+        end
+    end
+
+    for m in pairs(overlays) do
+        if not seenModels[m] or not m.Parent then destroyTargetOverlay(m) end
+    end
+    for _, item in ipairs(list) do
+        if flags.espEnabled and not overlays[item.model] then overlays[item.model] = createTargetOverlay(item.model) end
+    end
+    targetList = list
+    lastScan = now
+    scanDirty = false
+end
+
+local function getBoxBounds2D(model, cam)
+    local ok, cf, sz = pcall(function() return model:GetBoundingBox() end)
+    if not ok or not cf or not sz then return nil end
+    local half = sz * 0.5
+    local minX, minY, maxX, maxY, visCount = math.huge, math.huge, -math.huge, -math.huge, 0
+    for xs = -1, 1, 2 do
+        for ys = -1, 1, 2 do
+            for zs = -1, 1, 2 do
+                local pt = cam:WorldToViewportPoint((cf * CFrame.new(half.X * xs, half.Y * ys, half.Z * zs)).Position)
+                if pt.Z > 0 then
+                    visCount += 1
+                    minX = math.min(minX, pt.X); minY = math.min(minY, pt.Y)
+                    maxX = math.max(maxX, pt.X); maxY = math.max(maxY, pt.Y)
+                end
+            end
+        end
+    end
+    if visCount < 2 then return nil end
+    local vp = cam.ViewportSize
+    if maxX < 0 or maxY < 0 or minX > vp.X or minY > vp.Y then return nil end
+    return math.clamp(minX, 0, vp.X), math.clamp(minY, 0, vp.Y), math.clamp(maxX, 0, vp.X), math.clamp(maxY, 0, vp.Y)
+end
+
+local function draw3DBox(ov, model, cam, col)
+    local ok, cf, sz = pcall(function() return model:GetBoundingBox() end)
+    if not ok or not cf or not sz then for _, e in ipairs(ov.box3dEdges) do e.Visible = false end; return end
+    local h = sz * 0.5
+    local corners3D = {
+        (cf * CFrame.new(-h.X, h.Y, -h.Z)).Position, (cf * CFrame.new(h.X, h.Y, -h.Z)).Position,
+        (cf * CFrame.new(h.X, h.Y, h.Z)).Position,   (cf * CFrame.new(-h.X, h.Y, h.Z)).Position,
+        (cf * CFrame.new(-h.X, -h.Y, -h.Z)).Position,(cf * CFrame.new(h.X, -h.Y, -h.Z)).Position,
+        (cf * CFrame.new(h.X, -h.Y, h.Z)).Position,  (cf * CFrame.new(-h.X, -h.Y, h.Z)).Position
+    }
+    local projected = {}
+    for i = 1, 8 do
+        local sp, onS = cam:WorldToViewportPoint(corners3D[i])
+        if not onS or sp.Z <= 0 then for _, e in ipairs(ov.box3dEdges) do e.Visible = false end; return end
+        projected[i] = Vector2.new(sp.X, sp.Y)
+    end
+    local edges = { {1,2},{2,3},{3,4},{4,1},{5,6},{6,7},{7,8},{8,5},{1,5},{2,6},{3,7},{4,8} }
+    for i, pair in ipairs(edges) do drawSegment(ov.box3dEdges[i], projected[pair[1]], projected[pair[2]], col, 1.3) end
+end
+
+local function updateAimbot(cam, vp)
+    if flags.aimbotEnabled and flags.aimShowFov then
+        FovCircle.Visible = true
+        FovCircle.Position = UDim2.fromOffset(vp.X * 0.5, vp.Y * 0.5)
+        FovCircle.Size = UDim2.fromOffset(settings.aimFov * 2, settings.aimFov * 2)
+        FovStroke.Color = COLORS.FovCircle
+        FovStroke.Transparency = settings.circleTransparency
+    else
+        FovCircle.Visible = false
+    end
+
+    if not flags.aimbotEnabled then return end
+    local center = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local bestDist2D, bestPos3D, myChar = settings.aimFov, nil, LocalPlayer.Character
+
+    for _, item in ipairs(targetList) do
+        if math.max(0, item.humanoid.Health) > 0 then
+            local ally = (not item.isNpc) and isTeammate(item.player) or false
+            local selectedFlag = item.player and state.selectedEspPlayers[item.player.Name] == true
+            local allow = true
+            if item.isNpc and not flags.aimNpcTargets then allow = false
+            elseif not item.isNpc and flags.aimTeamCheck and ally then allow = false
+            elseif flags.aimSelectedOnly and (item.isNpc or not selectedFlag) then allow = false end
+
+            if allow then
+                local part = getAimPart(item.model, item.root)
+                if (part.Position - cam.CFrame.Position).Magnitude <= settings.aimMaxDistance then
+                    local sp, onScreen = cam:WorldToViewportPoint(part.Position)
+                    if onScreen and sp.Z > 0 then
+                        local d2d = (Vector2.new(sp.X, sp.Y) - center).Magnitude
+                        if d2d <= bestDist2D then
+                            if (not flags.aimVisibleOnly) or hasClearLineOfSight(cam.CFrame.Position, part.Position, item.model, myChar) then
+                                bestDist2D = d2d; bestPos3D = part.Position
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if bestPos3D then
+        local desired = CFrame.lookAt(cam.CFrame.Position, bestPos3D)
+        cam.CFrame = cam.CFrame:Lerp(desired, math.clamp(settings.aimSmoothness, 0.04, 0.95))
+    end
+end
+
+local function updateVisuals(cam)
+    local vp = cam.ViewportSize
+    updateCrosshairVisual(vp)
+    updateAimbot(cam, vp)
+
+    if not flags.espEnabled then
+        for _, ov in pairs(overlays) do hideTargetOverlay(ov) end
+        RadarFrame.Visible = false
+        return
+    end
+
+    RadarFrame.Visible = flags.radarEsp
+    RadarFrame.Size = UDim2.fromOffset(settings.radarSize, settings.radarSize)
+
+    local myRoot = LocalPlayer.Character and getCharacterRoot(LocalPlayer.Character, LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+    local _, yaw = cam.CFrame:ToOrientation()
+    local radarDotIdx, hlCount = 0, 0
+
+    for _, item in ipairs(targetList) do
+        local ov = overlays[item.model]
+        if ov then
+            local hp = math.max(0, item.humanoid.Health)
+            local ally = (not item.isNpc) and isTeammate(item.player) or false
+            local selectedFlag = item.player and state.selectedEspPlayers[item.player.Name] == true
+            local filteredOut = (hp <= 0)
+                or (flags.teamCheck and flags.hideTeammates and ally)
+                or (flags.selectedPlayersOnly and (item.isNpc or not selectedFlag))
+
+            if filteredOut then
+                hideTargetOverlay(ov)
+            else
+                local dist = (item.root.Position - cam.CFrame.Position).Magnitude
+                if dist > settings.maxDistance then
+                    hideTargetOverlay(ov)
+                else
+                    local col = item.isNpc and COLORS.NPC or (ally and COLORS.Ally or COLORS.Enemy)
+                    if selectedFlag then col = COLORS.Selected end
+
+                    if flags.radarEsp and myRoot then
+                        local rel = item.root.Position - myRoot.Position
+                        local flat = Vector3.new(rel.X, 0, rel.Z)
+                        if flat.Magnitude <= settings.radarRange then
+                            radarDotIdx += 1
+                            local dot = getRadarDot(radarDotIdx)
+                            local cosY, sinY = math.cos(-yaw), math.sin(-yaw)
+                            local rx = (flat.X * cosY - flat.Z * sinY) / settings.radarRange
+                            local rz = (flat.X * sinY + flat.Z * cosY) / settings.radarRange
+                            local halfR = settings.radarSize * 0.5 - 8
+                            dot.Position = UDim2.fromOffset(settings.radarSize * 0.5 + math.clamp(rx, -1, 1) * halfR, settings.radarSize * 0.5 + math.clamp(rz, -1, 1) * halfR)
+                            dot.BackgroundColor3 = col
+                            dot.Visible = true
+                        end
+                    end
+
+                    if hlCount < MAX_HIGHLIGHTS then
+                        ov.hl.Adornee = item.model; ov.hl.FillColor = col; ov.hl.OutlineColor = col
+                        ov.hl.FillTransparency = settings.espFillTransparency; ov.hl.OutlineTransparency = settings.espOutlineTransparency
+                        ov.hl.Enabled = true; hlCount += 1
+                    else
+                        ov.hl.Enabled = false
+                    end
+
+                    local minX, minY, maxX, maxY = getBoxBounds2D(item.model, cam)
+                    if not minX then
+                        hideTargetOverlay(ov)
+                    else
+                        ov.holder.Visible = true
+                        local w, h = math.max(4, maxX - minX), math.max(6, maxY - minY)
+
+                        if flags.box2d then
+                            ov.box2d.Visible = true; ov.box2d.Position = UDim2.fromOffset(minX, minY); ov.box2d.Size = UDim2.fromOffset(w, h)
+                            ov.box2d.BackgroundColor3 = col; ov.boxStroke.Color = col
+                        else ov.box2d.Visible = false end
+
+                        if flags.box3d then draw3DBox(ov, item.model, cam, col) else for _, e in ipairs(ov.box3dEdges) do e.Visible = false end end
+
+                        if flags.healthBar then
+                            local ratio = math.clamp(hp / math.max(1, item.humanoid.MaxHealth), 0, 1)
+                            ov.hpBack.Visible = true; ov.hpBack.Position = UDim2.fromOffset(math.max(0, minX - 6), minY); ov.hpBack.Size = UDim2.fromOffset(4, h)
+                            ov.hpFill.Size = UDim2.new(1, 0, ratio, 0)
+                            ov.hpFill.BackgroundColor3 = ratio <= 0.3 and COLORS.HealthLow or (ratio <= 0.65 and COLORS.HealthMid or COLORS.HealthHigh)
+                        else ov.hpBack.Visible = false end
+
+                        if flags.nameEsp then
+                            local disp = item.player and (item.player.DisplayName .. " (@" .. item.player.Name .. ")") or ("[NPC] " .. item.model.Name)
+                            ov.nameLbl.Visible = true; ov.nameLbl.Text = disp; ov.nameLbl.TextColor3 = col; ov.nameLbl.Position = UDim2.fromOffset(minX + w * 0.5 - 120, math.max(0, minY - 17))
+                        else ov.nameLbl.Visible = false end
+
+                        if flags.distanceEsp then
+                            ov.distLbl.Visible = true; ov.distLbl.Text = string.format("%.0f м", dist); ov.distLbl.Position = UDim2.fromOffset(minX + w * 0.5 - 120, maxY + 2)
+                        else ov.distLbl.Visible = false end
+
+                        local headPart = item.model:FindFirstChild("Head")
+                        if flags.headDot and headPart and headPart:IsA("BasePart") then
+                            local hpPt, onHead = cam:WorldToViewportPoint(headPart.Position)
+                            if onHead and hpPt.Z > 0 then ov.headDot.Visible = true; ov.headDot.Position = UDim2.fromOffset(hpPt.X, hpPt.Y); ov.headDot.BackgroundColor3 = col
+                            else ov.headDot.Visible = false end
+                        else ov.headDot.Visible = false end
+
+                        if flags.snaplines then drawSegment(ov.snapline, Vector2.new(vp.X * 0.5, vp.Y * 0.5), Vector2.new(minX + w * 0.5, minY + h * 0.5), COLORS.Snapline, 1.2)
+                        else ov.snapline.Visible = false end
+
+                        if flags.tracers then drawSegment(ov.tracer, Vector2.new(vp.X * 0.5, vp.Y - 6), Vector2.new(minX + w * 0.5, maxY), col, 1.3)
+                        else ov.tracer.Visible = false end
+
+                        if flags.skeletonEsp then
+                            for idx, pair in ipairs(SKELETON_LINKS) do
+                                local seg, pA, pB = ov.bones[idx], item.model:FindFirstChild(pair[1]), item.model:FindFirstChild(pair[2])
+                                if pA and pB and pA:IsA("BasePart") and pB:IsA("BasePart") then
+                                    local sA, onA = cam:WorldToViewportPoint(pA.Position)
+                                    local sB, onB = cam:WorldToViewportPoint(pB.Position)
+                                    if onA and onB and sA.Z > 0 and sB.Z > 0 then drawSegment(seg, Vector2.new(sA.X, sA.Y), Vector2.new(sB.X, sB.Y), col, 1.2)
+                                    else seg.Visible = false end
+                                else seg.Visible = false end
+                            end
+                        else for _, b in ipairs(ov.bones) do b.Visible = false end end
+                    end
+                end
+            end
+        end
+    end
+    for i = radarDotIdx + 1, #radarDots do radarDots[i].Visible = false end
+end
+
+--============================================================
+-- Movement, NoClip & Anti-Smoke FX
+--============================================================
+local function syncTestNoClip()
+    local char = LocalPlayer.Character
+    if not char then return end
+    if flags.noclipTestMap and isOwnTestPlace() then
+        for _, p in ipairs(char:GetDescendants()) do
+            if p:IsA("BasePart") then
+                if savedCollisions[p] == nil then savedCollisions[p] = p.CanCollide end
+                p.CanCollide = false
+            end
+        end
+    elseif next(savedCollisions) then
+        for p, oldC in pairs(savedCollisions) do
+            if p and p.Parent and p:IsA("BasePart") then p.CanCollide = oldC end
+            savedCollisions[p] = nil
+        end
+    end
+end
+
+local function updateMovementAndFx(cam)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = hum and getCharacterRoot(char, hum)
+    if not hum or not root then MoveBanner.Visible = false; return end
+
+    local spd = root.AssemblyLinearVelocity.Magnitude
+    local yNow = root.Position.Y
+    if hum.FloorMaterial == Enum.Material.Air then
+        if not jumpStartY then jumpStartY = yNow; peakJump = 0
+        else peakJump = math.max(peakJump, math.max(0, yNow - jumpStartY)) end
+    else
+        jumpStartY = nil
+    end
+
+    MoveBanner.Visible = flags.uiIndicators and (flags.speedDisplay or flags.jumpDisplay)
+    if MoveBanner.Visible then
+        local chunks = {}
+        if flags.speedDisplay then table.insert(chunks, string.format("Скорость: %.1f", spd)) end
+        if flags.jumpDisplay then table.insert(chunks, string.format("Прыжок: %.1f м", peakJump)) end
+        MoveText.Text = table.concat(chunks, "  |  ")
+    end
+
+    if flags.noclipTestMap then syncTestNoClip() end
+
+    if flags.flyMode then
+        local dir = hum.MoveDirection
+        local look, right = cam.CFrame.LookVector, cam.CFrame.RightVector
+        local vel = Vector3.zero
+        if dir.Magnitude > 0.05 then
+            local fwd = dir:Dot(Vector3.new(look.X, 0, look.Z).Unit)
+            local side = dir:Dot(Vector3.new(right.X, 0, right.Z).Unit)
+            vel = (look * fwd + right * side) * settings.flySpeed
+        end
+        root.AssemblyLinearVelocity = vel
+    end
+end
+
+local function recordSnap(inst, prop)
+    local m = propSnap[inst]
+    if not m then m = {}; propSnap[inst] = m end
+    if m[prop] == nil then
+        local ok, val = pcall(function() return inst[prop] end)
+        if ok then m[prop] = val end
+    end
+end
+
+local function isSmokeLike(nameStr)
+    local s = string.lower(tostring(nameStr or ""))
+    return string.find(s, "smoke", 1, true) or string.find(s, "fog", 1, true)
+        or string.find(s, "gas", 1, true) or string.find(s, "dust", 1, true)
+        or string.find(s, "steam", 1, true) or string.find(s, "cloud", 1, true)
+end
+
+local function applyFxOptimization(on)
+    if on == flags.fpsBoost then return end
+    flags.fpsBoost = on
+    if on then
+        fpsSnap = { shadows = Lighting.GlobalShadows, fogEnd = Lighting.FogEnd }
+        Lighting.GlobalShadows = false; Lighting.FogEnd = 1000000
+        for _, d in ipairs(Workspace:GetDescendants()) do
+            if d:IsA("ParticleEmitter") then
+                recordSnap(d, "Enabled"); recordSnap(d, "Rate"); d.Enabled = false
+                pcall(function() d.Rate = 0; d:Clear() end)
+            elseif d:IsA("Smoke") or d:IsA("Fire") or d:IsA("Sparkles") then
+                recordSnap(d, "Enabled"); d.Enabled = false
+            elseif d:IsA("BasePart") then
+                recordSnap(d, "CastShadow"); d.CastShadow = false
+                if flags.antiSmokeFx and isSmokeLike(d.Name) then recordSnap(d, "Transparency"); d.Transparency = 1 end
+            end
+        end
+        pushNotification("Оптимизация", "Ускорение FPS и скрытие дыма включены", "ok")
+    else
+        if fpsSnap then Lighting.GlobalShadows = fpsSnap.shadows; Lighting.FogEnd = fpsSnap.fogEnd; fpsSnap = nil end
+        for inst, props in pairs(propSnap) do
+            if inst and inst.Parent then for prop, prev in pairs(props) do pcall(function() inst[prop] = prev end) end end
+            propSnap[inst] = nil
+        end
+        pushNotification("Оптимизация", "Обычная графика восстановлена", "info")
+    end
+end
+
+--============================================================
+-- Splash Screen, Draggable & Resizable "Открыть меню" Button,
+-- Main Menu Window with Animations
+--============================================================
+local SplashOverlay = Instance.new("Frame")
+SplashOverlay.Name = "SplashOverlay"
+SplashOverlay.AnchorPoint = Vector2.new(0.5, 0.5)
+SplashOverlay.Position = UDim2.fromScale(0.5, 0.5)
+SplashOverlay.Size = UDim2.fromOffset(304, 128)
+SplashOverlay.BackgroundColor3 = Color3.fromRGB(16, 18, 32)
+SplashOverlay.ZIndex = 110
+SplashOverlay.Parent = ScreenGui
+Instance.new("UICorner", SplashOverlay).CornerRadius = UDim.new(0, 16)
+local SplashStroke = Instance.new("UIStroke", SplashOverlay)
+SplashStroke.Color = Color3.fromRGB(142, 92, 255)
+SplashStroke.Thickness = 2
+
+local SplashTitle = Instance.new("TextLabel")
+SplashTitle.Size = UDim2.new(1, -20, 0, 30); SplashTitle.Position = UDim2.fromOffset(10, 16); SplashTitle.BackgroundTransparency = 1
+SplashTitle.Font = Enum.Font.GothamBold; SplashTitle.TextSize = 16; SplashTitle.TextColor3 = Color3.fromRGB(246, 244, 255)
+SplashTitle.Text = "✦ AETHER SUITE v7.4"; SplashTitle.ZIndex = 111; SplashTitle.Parent = SplashOverlay
+
+local SplashSub = Instance.new("TextLabel")
+SplashSub.Size = UDim2.new(1, -20, 0, 22); SplashSub.Position = UDim2.fromOffset(10, 48); SplashSub.BackgroundTransparency = 1
+SplashSub.Font = Enum.Font.Gotham; SplashSub.TextSize = 11; SplashSub.TextColor3 = Color3.fromRGB(142, 238, 192)
+SplashSub.Text = "Эффекты убийства, анимации и удобный HUD..."; SplashSub.ZIndex = 111; SplashSub.Parent = SplashOverlay
+
+local SplashBarBack = Instance.new("Frame")
+SplashBarBack.Size = UDim2.new(1, -36, 0, 6); SplashBarBack.Position = UDim2.fromOffset(18, 86)
+SplashBarBack.BackgroundColor3 = Color3.fromRGB(34, 38, 64); SplashBarBack.BorderSizePixel = 0; SplashBarBack.ZIndex = 111; SplashBarBack.Parent = SplashOverlay
+Instance.new("UICorner", SplashBarBack).CornerRadius = UDim.new(1, 0)
+
+local SplashBarFill = Instance.new("Frame")
+SplashBarFill.Size = UDim2.new(0.1, 0, 1, 0); SplashBarFill.BackgroundColor3 = Color3.fromRGB(142, 92, 255)
+SplashBarFill.BorderSizePixel = 0; SplashBarFill.ZIndex = 112; SplashBarFill.Parent = SplashBarBack
+Instance.new("UICorner", SplashBarFill).CornerRadius = UDim.new(1, 0)
+
+-- Draggable & Resizable "Открыть меню" Button Container
+local OpenBtnFrame = Instance.new("Frame")
+OpenBtnFrame.Name = "OpenMenuContainer"
+OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight)
+OpenBtnFrame.Position = tableToUDim(state.positions.openBtn, DEFAULT_POSITIONS.openBtn)
+OpenBtnFrame.Active = true
+OpenBtnFrame.Visible = false
+OpenBtnFrame.ZIndex = 70
+OpenBtnFrame.Parent = ScreenGui
+Instance.new("UICorner", OpenBtnFrame).CornerRadius = UDim.new(0, 11)
+local ShowMenuStroke = Instance.new("UIStroke", OpenBtnFrame)
+ShowMenuStroke.Thickness = 1.5
+
+local ShowMenuButton = Instance.new("TextButton")
+ShowMenuButton.Name = "ShowMenuButton"
+ShowMenuButton.Size = UDim2.new(1, -18, 1, 0)
+ShowMenuButton.Position = UDim2.fromOffset(0, 0)
+ShowMenuButton.BackgroundTransparency = 1
+ShowMenuButton.Font = Enum.Font.GothamBold
+ShowMenuButton.TextSize = 12
+ShowMenuButton.Text = "✦ Открыть меню"
+ShowMenuButton.ZIndex = 71
+ShowMenuButton.Parent = OpenBtnFrame
+
+local OpenResizeHandle = Instance.new("TextButton")
+OpenResizeHandle.Size = UDim2.fromOffset(18, 18)
+OpenResizeHandle.Position = UDim2.new(1, -18, 1, -18)
+OpenResizeHandle.BackgroundTransparency = 1
+OpenResizeHandle.Font = Enum.Font.GothamBold
+OpenResizeHandle.TextSize = 11
+OpenResizeHandle.Text = "◢"
+OpenResizeHandle.ZIndex = 72
+OpenResizeHandle.Parent = OpenBtnFrame
+
+makeDraggable(OpenBtnFrame, OpenBtnFrame, function(pos) state.positions.openBtn = udimToTable(pos) end)
+makeDraggable(ShowMenuButton, OpenBtnFrame, function(pos) state.positions.openBtn = udimToTable(pos) end)
+
+do
+    local rDrag, rInp, rStart, rSize = false, nil, nil, nil
+    OpenResizeHandle.InputBegan:Connect(function(inp)
+        if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            rDrag, rInp, rStart, rSize = true, inp, inp.Position, OpenBtnFrame.AbsoluteSize
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if rDrag and inp == rInp then
+            local d = inp.Position - rStart
+            state.openBtnWidth = math.clamp(rSize.X + d.X, 96, 260)
+            state.openBtnHeight = math.clamp(rSize.Y + d.Y, 28, 72)
+            OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp == rInp then rDrag, rInp = false, nil end
+    end)
+end
+
+-- Main Window
+local MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.fromOffset(state.menuWidth, state.menuHeight)
+MainFrame.Position = tableToUDim(state.positions.menu, DEFAULT_POSITIONS.menu)
+MainFrame.Active = true
+MainFrame.Visible = false
+MainFrame.ZIndex = 30
+MainFrame.Parent = ScreenGui
+Instance.new("UICorner", MainFrame).CornerRadius = UDim.new(0, 16)
+local MainStroke = Instance.new("UIStroke", MainFrame)
+MainStroke.Thickness = 1.6
+
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 52)
+Header.BackgroundTransparency = 1
+Header.ZIndex = 31
+Header.Parent = MainFrame
+
+local HeaderTitle = Instance.new("TextLabel")
+HeaderTitle.Size = UDim2.new(1, -264, 1, 0)
+HeaderTitle.Position = UDim2.fromOffset(16, 0)
+HeaderTitle.BackgroundTransparency = 1
+HeaderTitle.Font = Enum.Font.GothamBold
+HeaderTitle.TextSize = 14
+HeaderTitle.TextXAlignment = Enum.TextXAlignment.Left
+HeaderTitle.TextTruncate = Enum.TextTruncate.AtEnd
+HeaderTitle.Text = "✦ AETHER SUITE v7.4"
+HeaderTitle.ZIndex = 32
+HeaderTitle.Parent = Header
+
+local FullscreenConfigBtn = Instance.new("TextButton")
+FullscreenConfigBtn.Size = UDim2.fromOffset(118, 30)
+FullscreenConfigBtn.Position = UDim2.new(1, -244, 0, 11)
+FullscreenConfigBtn.Font = Enum.Font.GothamBold
+FullscreenConfigBtn.TextSize = 10
+FullscreenConfigBtn.Text = "На весь экран"
+FullscreenConfigBtn.ZIndex = 32
+FullscreenConfigBtn.Parent = Header
+Instance.new("UICorner", FullscreenConfigBtn).CornerRadius = UDim.new(0, 8)
+
+local HideBtn = Instance.new("TextButton")
+HideBtn.Size = UDim2.fromOffset(64, 30)
+HideBtn.Position = UDim2.new(1, -120, 0, 11)
+HideBtn.Font = Enum.Font.GothamBold
+HideBtn.TextSize = 11
+HideBtn.Text = "Свернуть"
+HideBtn.ZIndex = 32
+HideBtn.Parent = Header
+Instance.new("UICorner", HideBtn).CornerRadius = UDim.new(0, 8)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.fromOffset(50, 30)
+CloseBtn.Position = UDim2.new(1, -50, 0, 11)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 11
+CloseBtn.Text = "✕"
+CloseBtn.ZIndex = 32
+CloseBtn.Parent = Header
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 8)
+
+local Sidebar = Instance.new("Frame")
+Sidebar.Name = "Sidebar"
+Sidebar.Size = UDim2.new(0, 146, 1, -86)
+Sidebar.Position = UDim2.fromOffset(10, 56)
+Sidebar.BorderSizePixel = 0
+Sidebar.ZIndex = 31
+Sidebar.Parent = MainFrame
+Instance.new("UICorner", Sidebar).CornerRadius = UDim.new(0, 12)
+
+local SideLabel = Instance.new("TextLabel")
+SideLabel.Size = UDim2.new(1, -14, 0, 20)
+SideLabel.Position = UDim2.fromOffset(12, 7)
+SideLabel.BackgroundTransparency = 1
+SideLabel.Font = Enum.Font.GothamBold
+SideLabel.TextSize = 9
+SideLabel.TextXAlignment = Enum.TextXAlignment.Left
+SideLabel.Text = "РАЗДЕЛЫ"
+SideLabel.ZIndex = 32
+SideLabel.Parent = Sidebar
+
+local NavList = Instance.new("ScrollingFrame")
+NavList.Size = UDim2.new(1, -10, 1, -34)
+NavList.Position = UDim2.fromOffset(5, 30)
+NavList.BackgroundTransparency = 1
+NavList.ScrollBarThickness = 2
+NavList.CanvasSize = UDim2.new(0, 0, 0, 0)
+NavList.AutomaticCanvasSize = Enum.AutomaticSize.Y
+NavList.ZIndex = 32
+NavList.Parent = Sidebar
+local NavLayout = Instance.new("UIListLayout", NavList)
+NavLayout.Padding = UDim.new(0, 5)
+
+local SearchInput = Instance.new("TextBox")
+SearchInput.Size = UDim2.new(1, -176, 0, 32)
+SearchInput.Position = UDim2.fromOffset(166, 56)
+SearchInput.Font = Enum.Font.Gotham
+SearchInput.TextSize = 11
+SearchInput.PlaceholderText = "Поиск функций и эффектов..."
+SearchInput.Text = ""
+SearchInput.ClearTextOnFocus = false
+SearchInput.ZIndex = 32
+SearchInput.Parent = MainFrame
+Instance.new("UICorner", SearchInput).CornerRadius = UDim.new(0, 9)
+
+local BodyScroll = Instance.new("ScrollingFrame")
+BodyScroll.Size = UDim2.new(1, -176, 1, -124)
+BodyScroll.Position = UDim2.fromOffset(166, 94)
+BodyScroll.BackgroundTransparency = 1
+BodyScroll.ScrollBarThickness = 4
+BodyScroll.CanvasSize = UDim2.new(0, 0, 0, 0)
+BodyScroll.ZIndex = 32
+BodyScroll.Parent = MainFrame
+
+local BodyLayout = Instance.new("UIListLayout")
+BodyLayout.Padding = UDim.new(0, 7)
+BodyLayout.Parent = BodyScroll
+
+local FooterLabel = Instance.new("TextLabel")
+FooterLabel.Size = UDim2.new(1, -48, 0, 20)
+FooterLabel.Position = UDim2.new(0, 14, 1, -24)
+FooterLabel.BackgroundTransparency = 1
+FooterLabel.Font = Enum.Font.GothamBold
+FooterLabel.TextSize = 9
+FooterLabel.TextXAlignment = Enum.TextXAlignment.Left
+FooterLabel.Text = "AETHER SUITE v7.4  •  ЭФФЕКТЫ УБИЙСТВ И АНИМАЦИИ"
+FooterLabel.ZIndex = 32
+FooterLabel.Parent = MainFrame
+
+local ResizeHandle = Instance.new("TextButton")
+ResizeHandle.Size = UDim2.fromOffset(26, 26)
+ResizeHandle.Position = UDim2.new(1, -26, 1, -26)
+ResizeHandle.BackgroundTransparency = 1
+ResizeHandle.Font = Enum.Font.GothamBold
+ResizeHandle.TextSize = 13
+ResizeHandle.Text = "◢"
+ResizeHandle.ZIndex = 36
+ResizeHandle.Parent = MainFrame
+
+makeDraggable(Header, MainFrame, function(pos)
+    state.positions.menu = udimToTable(pos)
+end, function() return state.fullscreenConfig end)
+
+do
+    local resizing, rInput, rStart, rSize = false, nil, nil, nil
+    ResizeHandle.InputBegan:Connect(function(inp)
+        if state.fullscreenConfig then return end
+        if inp.UserInputType == Enum.UserInputType.Touch or inp.UserInputType == Enum.UserInputType.MouseButton1 then
+            resizing, rInput, rStart, rSize = true, inp, inp.Position, MainFrame.AbsoluteSize
+        end
+    end)
+    UserInputService.InputChanged:Connect(function(inp)
+        if resizing and inp == rInput then
+            local d = inp.Position - rStart
+            state.menuWidth = math.clamp(rSize.X + d.X, 340, 680)
+            state.menuHeight = math.clamp(rSize.Y + d.Y, 320, 580)
+            MainFrame.Size = UDim2.fromOffset(state.menuWidth, state.menuHeight)
+        end
+    end)
+    UserInputService.InputEnded:Connect(function(inp)
+        if inp == rInput then resizing, rInput = false, nil end
+    end)
+end
+
+applySavedPositions = function()
+    OpenBtnFrame.Position = tableToUDim(state.positions.openBtn, DEFAULT_POSITIONS.openBtn)
+    OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight)
+    TelemetryBanner.Position = tableToUDim(state.positions.telemetry, DEFAULT_POSITIONS.telemetry)
+    MoveBanner.Position = tableToUDim(state.positions.moveHud, DEFAULT_POSITIONS.moveHud)
+    RadarFrame.Position = tableToUDim(state.positions.radar, DEFAULT_POSITIONS.radar)
+    if not state.fullscreenConfig then
+        MainFrame.Position = tableToUDim(state.positions.menu, DEFAULT_POSITIONS.menu)
+    end
+end
+
+applyWindowLayout = function()
+    if state.fullscreenConfig then
+        TweenService:Create(MainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.new(1, -16, 1, -16),
+            Position = UDim2.fromOffset(8, 8)
+        }):Play()
+        ResizeHandle.Visible = false
+        FullscreenConfigBtn.Text = "Обычный размер"
+    else
+        TweenService:Create(MainFrame, TweenInfo.new(0.22, Enum.EasingStyle.Quint, Enum.EasingDirection.Out), {
+            Size = UDim2.fromOffset(state.menuWidth, state.menuHeight),
+            Position = tableToUDim(state.positions.menu, DEFAULT_POSITIONS.menu)
+        }):Play()
+        ResizeHandle.Visible = true
+        FullscreenConfigBtn.Text = "На весь экран"
+    end
+end
+
+local isAnimatingWindow = false
+local function animateShowMenu()
+    if isAnimatingWindow then return end
+    isAnimatingWindow = true
+    state.hidden = false
+    OpenBtnFrame.Visible = false
+    MainFrame.Visible = true
+    local targetPos = state.fullscreenConfig and UDim2.fromOffset(8, 8) or tableToUDim(state.positions.menu, DEFAULT_POSITIONS.menu)
+    local targetSize = state.fullscreenConfig and UDim2.new(1, -16, 1, -16) or UDim2.fromOffset(state.menuWidth, state.menuHeight)
+    MainFrame.Size = UDim2.fromOffset(targetSize.X.Offset * 0.94, targetSize.Y.Offset * 0.94)
+    MainFrame.Position = UDim2.new(targetPos.X.Scale, targetPos.X.Offset, targetPos.Y.Scale, targetPos.Y.Offset + 16)
+    local tw = TweenService:Create(MainFrame, TweenInfo.new(0.25, Enum.EasingStyle.Back, Enum.EasingDirection.Out), {
+        Position = targetPos,
+        Size = targetSize
+    })
+    tw:Play()
+    tw.Completed:Wait()
+    isAnimatingWindow = false
+end
+
+local function animateHideMenu()
+    if isAnimatingWindow then return end
+    isAnimatingWindow = true
+    state.hidden = true
+    local tw = TweenService:Create(MainFrame, TweenInfo.new(0.18, Enum.EasingStyle.Quint, Enum.EasingDirection.In), {
+        Size = UDim2.fromOffset(MainFrame.AbsoluteSize.X * 0.88, 28)
+    })
+    tw:Play()
+    tw.Completed:Wait()
+    MainFrame.Visible = false
+    applyWindowLayout()
+    OpenBtnFrame.Visible = true
+    isAnimatingWindow = false
+end
+
+local function toggleFullscreenConfig()
+    state.fullscreenConfig = not state.fullscreenConfig
+    if state.fullscreenConfig then
+        state.activeTab = "Configs"
+        rebuildNav()
+    end
+    applyWindowLayout()
+    rebuildContent()
+end
+
+--============================================================
+-- UI Builders with Hover & Switch Animations
+--============================================================
+local navButtons = {}
+local scriptEditorBox, consoleBox, inspectorBox, historyHolder, notifHolder = nil, nil, nil, nil, nil
+
+local function clearBody()
+    for _, ch in ipairs(BodyScroll:GetChildren()) do
+        if ch:IsA("GuiObject") then ch:Destroy() end
+    end
+    scriptEditorBox, consoleBox, inspectorBox, historyHolder, notifHolder = nil, nil, nil, nil, nil
+end
+
+local function matchesFilter(txt)
+    local q = string.lower((SearchInput.Text or ""):match("^%s*(.-)%s*$") or "")
+    if q == "" then return true end
+    return string.find(string.lower(txt), q, 1, true) ~= nil
+end
+
+local function addSectionHeader(titleTxt)
+    if not matchesFilter(titleTxt) then return end
+    local pal = getPalette()
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -6, 0, 22); lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 10; lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = pal.accent; lbl.Text = string.upper(titleTxt); lbl.ZIndex = 33; lbl.Parent = BodyScroll
+end
+
+local function addQuickSummaryBar()
+    if not matchesFilter("статус убийства аим подсветка") then return end
+    local pal = getPalette()
+    local bar = Instance.new("Frame")
+    bar.Size = UDim2.new(1, -6, 0, 34)
+    bar.BackgroundColor3 = pal.panel
+    bar.ZIndex = 33
+    bar.Parent = BodyScroll
+    Instance.new("UICorner", bar).CornerRadius = UDim.new(0, 10)
+    local st = Instance.new("UIStroke", bar)
+    st.Thickness = 1
+    st.Color = pal.line
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -16, 1, 0)
+    lbl.Position = UDim2.fromOffset(8, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 10
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = pal.text
+    lbl.Text = string.format("Убийств: %d  •  Эффекты: %s  •  Аим: %s  •  ESP: %s",
+        state.killCount,
+        flags.killEffectsEnabled and "ВКЛ" or "ВЫКЛ",
+        flags.aimbotEnabled and "ВКЛ" or "ВЫКЛ",
+        flags.espEnabled and "ВКЛ" or "ВЫКЛ")
+    lbl.ZIndex = 34
+    lbl.Parent = bar
+end
+
+local function addLargeSwitch(titleTxt, descTxt, getter, setter)
+    if not matchesFilter(titleTxt .. " " .. (descTxt or "")) then return end
+    local pal = getPalette()
+
+    local card = Instance.new("TextButton")
+    card.Size = UDim2.new(1, -6, 0, 48); card.Text = ""; card.AutoButtonColor = false; card.ZIndex = 33; card.Parent = BodyScroll
+    Instance.new("UICorner", card).CornerRadius = UDim.new(0, 11)
+    local stroke = Instance.new("UIStroke", card); stroke.Thickness = 1.1
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.Size = UDim2.new(1, -86, 0, 20); nameLbl.Position = UDim2.fromOffset(12, 6); nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamBold; nameLbl.TextSize = 11.5; nameLbl.TextXAlignment = Enum.TextXAlignment.Left; nameLbl.Text = titleTxt; nameLbl.ZIndex = 34; nameLbl.Parent = card
+
+    local subLbl = Instance.new("TextLabel")
+    subLbl.Size = UDim2.new(1, -86, 0, 16); subLbl.Position = UDim2.fromOffset(12, 26); subLbl.BackgroundTransparency = 1
+    subLbl.Font = Enum.Font.Gotham; subLbl.TextSize = 10; subLbl.TextXAlignment = Enum.TextXAlignment.Left; subLbl.Text = descTxt or ""; subLbl.ZIndex = 34; subLbl.Parent = card
+
+    local badge = Instance.new("Frame")
+    badge.AnchorPoint = Vector2.new(1, 0.5); badge.Position = UDim2.new(1, -10, 0.5, 0); badge.Size = UDim2.fromOffset(60, 26); badge.ZIndex = 34; badge.Parent = card
+    Instance.new("UICorner", badge).CornerRadius = UDim.new(0, 8)
+
+    local badgeTxt = Instance.new("TextLabel")
+    badgeTxt.Size = UDim2.fromScale(1, 1); badgeTxt.BackgroundTransparency = 1; badgeTxt.Font = Enum.Font.GothamBold; badgeTxt.TextSize = 10; badgeTxt.ZIndex = 35; badgeTxt.Parent = badge
+
+    local function paint(animated)
+        local isOn = getter()
+        nameLbl.TextColor3 = pal.text; subLbl.TextColor3 = pal.muted
+        badgeTxt.TextColor3 = Color3.fromRGB(14, 16, 26); badgeTxt.Text = isOn and "ВКЛ" or "ВЫКЛ"
+        if animated then
+            TweenService:Create(card, TweenInfo.new(0.18), { BackgroundColor3 = isOn and pal.cardOn or pal.card }):Play()
+            TweenService:Create(stroke, TweenInfo.new(0.18), { Color = isOn and pal.on or pal.line }):Play()
+            TweenService:Create(badge, TweenInfo.new(0.18), { BackgroundColor3 = isOn and pal.on or pal.off }):Play()
+        else
+            card.BackgroundColor3 = isOn and pal.cardOn or pal.card
+            stroke.Color = isOn and pal.on or pal.line
+            badge.BackgroundColor3 = isOn and pal.on or pal.off
+        end
+    end
+    paint(false)
+
+    card.MouseEnter:Connect(function()
+        if not getter() then TweenService:Create(card, TweenInfo.new(0.14), { BackgroundColor3 = pal.cardHover }):Play() end
+    end)
+    card.MouseLeave:Connect(function() paint(true) end)
+    card.MouseButton1Click:Connect(function()
+        setter(not getter())
+        paint(true)
+    end)
+end
+
+local function addStepControl(titleTxt, valueStr, onDec, onInc)
+    if not matchesFilter(titleTxt) then return end
+    local pal = getPalette()
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -6, 0, 42); row.BackgroundColor3 = pal.card; row.ZIndex = 33; row.Parent = BodyScroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -118, 1, 0); lbl.Position = UDim2.fromOffset(12, 0); lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 11; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.TextColor3 = pal.text
+    lbl.Text = string.format("%s: %s", titleTxt, tostring(valueStr)); lbl.ZIndex = 34; lbl.Parent = row
+
+    local minusBtn = Instance.new("TextButton")
+    minusBtn.Size = UDim2.fromOffset(42, 28); minusBtn.Position = UDim2.new(1, -94, 0.5, -14); minusBtn.BackgroundColor3 = pal.accentSoft
+    minusBtn.Font = Enum.Font.GothamBold; minusBtn.TextSize = 14; minusBtn.TextColor3 = pal.text; minusBtn.Text = "-"; minusBtn.ZIndex = 34; minusBtn.Parent = row
+    Instance.new("UICorner", minusBtn).CornerRadius = UDim.new(0, 8)
+
+    local plusBtn = Instance.new("TextButton")
+    plusBtn.Size = UDim2.fromOffset(42, 28); plusBtn.Position = UDim2.new(1, -48, 0.5, -14); plusBtn.BackgroundColor3 = pal.accent
+    plusBtn.Font = Enum.Font.GothamBold; plusBtn.TextSize = 14; plusBtn.TextColor3 = Color3.new(1, 1, 1); plusBtn.Text = "+"; plusBtn.ZIndex = 34; plusBtn.Parent = row
+    Instance.new("UICorner", plusBtn).CornerRadius = UDim.new(0, 8)
+
+    minusBtn.MouseButton1Click:Connect(function() onDec(); rebuildContent() end)
+    plusBtn.MouseButton1Click:Connect(function() onInc(); rebuildContent() end)
+end
+
+local function addActionButton(titleTxt, onClick, accentOverride)
+    if not matchesFilter(titleTxt) then return end
+    local pal = getPalette()
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -6, 0, 38); btn.BackgroundColor3 = accentOverride or pal.accent; btn.AutoButtonColor = false
+    btn.Font = Enum.Font.GothamBold; btn.TextSize = 11.5; btn.TextColor3 = Color3.new(1, 1, 1); btn.Text = titleTxt; btn.ZIndex = 33; btn.Parent = BodyScroll
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 10)
+    btn.MouseEnter:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.12), { Size = UDim2.new(1, -4, 0, 39) }):Play()
+    end)
+    btn.MouseLeave:Connect(function()
+        TweenService:Create(btn, TweenInfo.new(0.12), { Size = UDim2.new(1, -6, 0, 38) }):Play()
+    end)
+    btn.MouseButton1Click:Connect(onClick)
+end
+
+local function addSwatchRow(titleTxt, swatches, getCurrentColor, onSelectColor)
+    if not matchesFilter(titleTxt) then return end
+    local pal = getPalette()
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -6, 0, 46); row.BackgroundColor3 = pal.card; row.ZIndex = 33; row.Parent = BodyScroll
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 10)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.45, 0, 1, 0); lbl.Position = UDim2.fromOffset(12, 0); lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold; lbl.TextSize = 11; lbl.TextXAlignment = Enum.TextXAlignment.Left; lbl.TextColor3 = pal.text; lbl.Text = titleTxt; lbl.ZIndex = 34; lbl.Parent = row
+
+    local idx = 0
+    for _, sw in ipairs(swatches) do
+        idx += 1
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.fromOffset(28, 28); b.Position = UDim2.new(1, -(idx * 34), 0.5, -14); b.BackgroundColor3 = sw.color; b.Text = ""; b.ZIndex = 34; b.Parent = row
+        Instance.new("UICorner", b).CornerRadius = UDim.new(1, 0)
+        local st = Instance.new("UIStroke", b); st.Thickness = 2; st.Color = (getCurrentColor() == sw.color) and pal.text or pal.line
+        b.MouseButton1Click:Connect(function() onSelectColor(sw.color, sw.name); rebuildContent() end)
+    end
+end
+
+applyAimProfile = function(profileName)
+    local prof = AIM_PROFILES[profileName]
+    if not prof then return end
+    settings.aimProfile = profileName; settings.aimFov = prof.fov; settings.aimSmoothness = prof.smooth; settings.aimPart = prof.part; settings.aimMaxDistance = prof.maxDist
+    pushNotification("Профиль прицела", "Выбран: " .. profileName, "ok")
+end
+
+local function refreshDynamicLists()
+    local pal = getPalette()
+    if historyHolder then
+        for _, ch in ipairs(historyHolder:GetChildren()) do if ch:IsA("GuiObject") then ch:Destroy() end end
+        for i = 1, math.min(14, #state.execHistory) do
+            local item = Instance.new("TextLabel"); item.Size = UDim2.new(1, 0, 0, 24); item.BackgroundColor3 = pal.card
+            item.Font = Enum.Font.Code; item.TextSize = 10; item.TextXAlignment = Enum.TextXAlignment.Left; item.TextColor3 = pal.text; item.TextTruncate = Enum.TextTruncate.AtEnd
+            item.Text = " " .. state.execHistory[i]; item.ZIndex = 34; item.Parent = historyHolder
+            Instance.new("UICorner", item).CornerRadius = UDim.new(0, 7)
+        end
+    end
+    if notifHolder then
+        for _, ch in ipairs(notifHolder:GetChildren()) do if ch:IsA("GuiObject") then ch:Destroy() end end
+        for i = 1, math.min(14, #state.notifications) do
+            local item = Instance.new("TextLabel"); item.Size = UDim2.new(1, 0, 0, 24); item.BackgroundColor3 = pal.card
+            item.Font = Enum.Font.Gotham; item.TextSize = 10; item.TextXAlignment = Enum.TextXAlignment.Left; item.TextColor3 = pal.text; item.TextTruncate = Enum.TextTruncate.AtEnd
+            item.Text = " " .. state.notifications[i]; item.ZIndex = 34; item.Parent = notifHolder
+            Instance.new("UICorner", item).CornerRadius = UDim.new(0, 7)
+        end
+    end
+end
+
+rebuildContent = function()
+    clearBody()
+    local pal = getPalette()
+
+    if state.activeTab == "Home" then
+        addQuickSummaryBar()
+        addSectionHeader("Быстрый доступ")
+        addLargeSwitch("Эффекты убийства", "Волна, искры и баннер устранения при гибели цели", function() return flags.killEffectsEnabled end, function(v) flags.killEffectsEnabled = v end)
+        addLargeSwitch("Аимбот", "Плавное наведение в пределах круга FOV (без прострелов)", function() return flags.aimbotEnabled end, function(v) flags.aimbotEnabled = v end)
+        addLargeSwitch("Подсветка (ESP)", "2D/3D рамки, радар, здоровье, имена и скелет", function() return flags.espEnabled end, function(v) flags.espEnabled = v; scanDirty = true end)
+        addLargeSwitch("Индикаторы на экране", "Плашки FPS/пинга, скорости и высоты прыжка", function() return flags.uiIndicators end, function(v) flags.uiIndicators = v; TelemetryBanner.Visible = v and flags.telemetryHud end)
+        addActionButton("Тест эффекта убийства", function() playKillEffect("Тестовая цель", Workspace.CurrentCamera and (Workspace.CurrentCamera.CFrame.Position + Workspace.CurrentCamera.CFrame.LookVector * 14)) end, pal.danger)
+        addActionButton("Сбросить расположение всех окон", resetAllPositions, pal.accentSoft)
+        addActionButton("Открыть конфиги на весь экран", toggleFullscreenConfig)
+        addActionButton("Свернуть меню", animateHideMenu)
+
+    elseif state.activeTab == "Aimbot" then
+        addSectionHeader("Наведение (Аимбот)")
+        addLargeSwitch("Включить аимбот", "Наведение камеры только на видимые цели в круге FOV", function() return flags.aimbotEnabled end, function(v) flags.aimbotEnabled = v end)
+        addLargeSwitch("Показывать круг FOV", "Отображает радиус захвата цели на экране", function() return flags.aimShowFov end, function(v) flags.aimShowFov = v end)
+        addLargeSwitch("Проверка стен", "Не наводится сквозь препятствия", function() return flags.aimVisibleOnly end, function(v) flags.aimVisibleOnly = v end)
+        addLargeSwitch("Игнорировать союзников", "Не наводить на игроков своей команды", function() return flags.aimTeamCheck end, function(v) flags.aimTeamCheck = v end)
+        addLargeSwitch("Цели NPC", "Разрешить наведение на ботов/NPC", function() return flags.aimNpcTargets end, function(v) flags.aimNpcTargets = v; scanDirty = true end)
+        addLargeSwitch("Только выбранные игроки", "Наводить только на отмеченных ниже", function() return flags.aimSelectedOnly end, function(v) flags.aimSelectedOnly = v end)
+        addSectionHeader("Точная настройка")
+        addStepControl("Радиус круга FOV (px)", tostring(settings.aimFov), function() settings.aimFov = math.max(30, settings.aimFov - 15) end, function() settings.aimFov = math.min(360, settings.aimFov + 15) end)
+        addStepControl("Плавность наведения", string.format("%.2f", settings.aimSmoothness), function() settings.aimSmoothness = math.clamp(settings.aimSmoothness - 0.04, 0.04, 0.90) end, function() settings.aimSmoothness = math.clamp(settings.aimSmoothness + 0.04, 0.04, 0.90) end)
+        addStepControl("Дальность работы (м)", tostring(settings.aimMaxDistance), function() settings.aimMaxDistance = math.max(50, settings.aimMaxDistance - 50) end, function() settings.aimMaxDistance = math.min(1500, settings.aimMaxDistance + 50) end)
+        addActionButton("Точка прицеливания: " .. (settings.aimPart == "Head" and "Голова" or "Торс"), function()
+            settings.aimPart = (settings.aimPart == "Head") and "HumanoidRootPart" or "Head"; rebuildContent()
+        end)
+
+    elseif state.activeTab == "Visuals" then
+        addSectionHeader("Эффекты устранения")
+        addLargeSwitch("Эффекты убийства", "Анимация кольца, лучей и баннера при убийстве", function() return flags.killEffectsEnabled end, function(v) flags.killEffectsEnabled = v end)
+        addActionButton("Проверить эффект убийства", function() playKillEffect("Проверка визуала", Workspace.CurrentCamera and (Workspace.CurrentCamera.CFrame.Position + Workspace.CurrentCamera.CFrame.LookVector * 14)) end, pal.danger)
+
+        addSectionHeader("Внешний вид прицела и круга")
+        addSwatchRow("Цвет круга FOV", {
+            { name = "Фиолетовый", color = Color3.fromRGB(145, 91, 255) },
+            { name = "Мятный", color = Color3.fromRGB(64, 232, 158) },
+            { name = "Красный", color = Color3.fromRGB(255, 72, 92) },
+            { name = "Голубой", color = Color3.fromRGB(56, 198, 255) }
+        }, function() return COLORS.FovCircle end, function(c, n) COLORS.FovCircle = c; pushNotification("Цвет круга", n, "ok") end)
+        addStepControl("Прозрачность круга", string.format("%.2f", settings.circleTransparency), function() settings.circleTransparency = math.clamp(settings.circleTransparency - 0.05, 0.0, 0.95) end, function() settings.circleTransparency = math.clamp(settings.circleTransparency + 0.05, 0.0, 0.95) end)
+        addLargeSwitch("Свой прицел", "Показывать прицел в центре экрана", function() return flags.crosshairEnabled end, function(v) flags.crosshairEnabled = v end)
+        addActionButton("Стиль прицела: " .. settings.crosshairStyle, function()
+            local idx = 1; for i, s in ipairs(CROSSHAIR_STYLES) do if s == settings.crosshairStyle then idx = i; break end end
+            settings.crosshairStyle = CROSSHAIR_STYLES[(idx % #CROSSHAIR_STYLES) + 1]; rebuildContent()
+        end)
+        addStepControl("Размер прицела", tostring(settings.crosshairSize), function() settings.crosshairSize = math.max(6, settings.crosshairSize - 2) end, function() settings.crosshairSize = math.min(34, settings.crosshairSize + 2) end)
+
+        addSectionHeader("Подсветка игроков и NPC")
+        addLargeSwitch("Включить подсветку", "Общий переключатель ESP", function() return flags.espEnabled end, function(v) flags.espEnabled = v; scanDirty = true end)
+        addLargeSwitch("2D рамка", "Прямоугольная обводка цели", function() return flags.box2d end, function(v) flags.box2d = v end)
+        addLargeSwitch("3D коробка", "Объёмная рамка вокруг цели", function() return flags.box3d end, function(v) flags.box3d = v end)
+        addLargeSwitch("Радар", "Круговой радар (можно перетаскивать)", function() return flags.radarEsp end, function(v) flags.radarEsp = v end)
+        addLargeSwitch("Точка на голове", "Маленький маркер головы", function() return flags.headDot end, function(v) flags.headDot = v end)
+        addLargeSwitch("Линии от центра", "Snaplines к целям", function() return flags.snaplines end, function(v) flags.snaplines = v end)
+        addLargeSwitch("Линии снизу", "Tracers от низа экрана", function() return flags.tracers end, function(v) flags.tracers = v end)
+        addLargeSwitch("Полоска здоровья", "Индикатор HP сбоку", function() return flags.healthBar end, function(v) flags.healthBar = v end)
+        addLargeSwitch("Дистанция", "Расстояние в метрах", function() return flags.distanceEsp end, function(v) flags.distanceEsp = v end)
+        addLargeSwitch("Имена", "Ник и отображаемое имя", function() return flags.nameEsp end, function(v) flags.nameEsp = v end)
+        addLargeSwitch("Скелет", "Линии по костям персонажа", function() return flags.skeletonEsp end, function(v) flags.skeletonEsp = v end)
+        addLargeSwitch("Скрывать союзников", "Не подсвечивать свою команду", function() return flags.teamCheck and flags.hideTeammates end, function(v) flags.teamCheck = v; flags.hideTeammates = v end)
+        addLargeSwitch("Подсвечивать NPC", "Показывать ботов и NPC", function() return flags.npcEspEnabled end, function(v) flags.npcEspEnabled = v; scanDirty = true end)
+        addLargeSwitch("Режим только NPC", "Скрыть игроков, оставить только NPC", function() return flags.npcOnlyMode end, function(v) flags.npcOnlyMode = v; scanDirty = true end)
+
+    elseif state.activeTab == "Movement" then
+        addSectionHeader("Движение и перемещение")
+        addLargeSwitch("Индикатор скорости", "Плашка текущей скорости (перетаскиваемая)", function() return flags.speedDisplay end, function(v) flags.speedDisplay = v end)
+        addLargeSwitch("Индикатор прыжка", "Показывает высоту последнего прыжка", function() return flags.jumpDisplay end, function(v) flags.jumpDisplay = v end)
+        addLargeSwitch("Полёт", "Свободное движение в направлении взгляда", function() return flags.flyMode end, function(v) flags.flyMode = v end)
+        addLargeSwitch("Сквозь стены (тест-карта)", "Работает только на вашей тестовой карте", function() return flags.noclipTestMap end, function(v)
+            if v and not isOwnTestPlace() then flags.noclipTestMap = false; pushNotification("Ограничение", "Доступно только в своей тестовой карте", "warn")
+            else flags.noclipTestMap = v; syncTestNoClip() end
+        end)
+        addActionButton("Телепорт: Alpha", function()
+            local r = LocalPlayer.Character and getCharacterRoot(LocalPlayer.Character, LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+            if r then r.CFrame = state.testPoints.Alpha; pushNotification("Телепорт", "Alpha", "ok") end
+        end)
+        addActionButton("Телепорт: Bravo", function()
+            local r = LocalPlayer.Character and getCharacterRoot(LocalPlayer.Character, LocalPlayer.Character:FindFirstChildOfClass("Humanoid"))
+            if r then r.CFrame = state.testPoints.Bravo; pushNotification("Телепорт", "Bravo", "ok") end
+        end)
+
+    elseif state.activeTab == "Configs" then
+        addSectionHeader("Управление конфигами")
+        addActionButton(state.fullscreenConfig and "Вернуть обычный размер окна" or "Открыть на весь экран", toggleFullscreenConfig)
+        addActionButton("Сохранить конфиг (" .. state.activeConfigName .. ")", function() saveConfigByName(state.activeConfigName); rebuildContent() end)
+        addActionButton("Загрузить конфиг (" .. state.activeConfigName .. ")", function() loadConfigByName(state.activeConfigName) end, pal.on)
+        addActionButton("Сбросить все настройки и позиции", resetAllSettings, pal.danger)
+
+        addSectionHeader("Готовые профили аимбота")
+        for _, pInfo in ipairs({ { id = "Balanced", name = "Сбалансированный" }, { id = "Precision", name = "Точный" }, { id = "CloseRange", name = "Ближний бой" } }) do
+            addActionButton("Профиль: " .. pInfo.name, function() applyAimProfile(pInfo.id); rebuildContent() end, (settings.aimProfile == pInfo.id) and pal.on or pal.card)
+        end
+
+        addSectionHeader("Сохранённые профили")
+        refreshConfigList()
+        for _, cfgName in ipairs(state.savedConfigNames) do
+            addActionButton("Загрузить: " .. cfgName, function() loadConfigByName(cfgName) end, (cfgName == state.activeConfigName) and pal.on or pal.accentSoft)
+            if cfgName ~= "Default" then
+                addActionButton("Удалить: " .. cfgName, function() deleteConfigByName(cfgName); rebuildContent() end, pal.danger)
+            end
+        end
+
+    elseif state.activeTab == "Tools" then
+        addSectionHeader("Редактор скриптов")
+        scriptEditorBox = Instance.new("TextBox"); scriptEditorBox.Size = UDim2.new(1, -6, 0, 96); scriptEditorBox.BackgroundColor3 = pal.card
+        scriptEditorBox.TextColor3 = pal.text; scriptEditorBox.Font = Enum.Font.Code; scriptEditorBox.TextSize = 11; scriptEditorBox.MultiLine = true
+        scriptEditorBox.TextXAlignment = Enum.TextXAlignment.Left; scriptEditorBox.TextYAlignment = Enum.TextYAlignment.Top; scriptEditorBox.ClearTextOnFocus = false
+        scriptEditorBox.Text = state.scriptCode; scriptEditorBox.ZIndex = 34; scriptEditorBox.Parent = BodyScroll
+        Instance.new("UICorner", scriptEditorBox).CornerRadius = UDim.new(0, 9)
+        scriptEditorBox:GetPropertyChangedSignal("Text"):Connect(function() state.scriptCode = scriptEditorBox.Text end)
+        addActionButton("Выполнить скрипт", function() runLuaSnippet(state.scriptCode, "Редактор"); refreshDynamicLists() end)
+
+        addSectionHeader("Консоль команд")
+        consoleBox = Instance.new("TextBox"); consoleBox.Size = UDim2.new(1, -6, 0, 40); consoleBox.BackgroundColor3 = pal.card
+        consoleBox.TextColor3 = pal.on; consoleBox.Font = Enum.Font.Code; consoleBox.TextSize = 11; consoleBox.ClearTextOnFocus = false
+        consoleBox.Text = state.consoleInput; consoleBox.ZIndex = 34; consoleBox.Parent = BodyScroll
+        Instance.new("UICorner", consoleBox).CornerRadius = UDim.new(0, 9)
+        consoleBox:GetPropertyChangedSignal("Text"):Connect(function() state.consoleInput = consoleBox.Text end)
+        addActionButton("Запустить команду", function() runLuaSnippet(state.consoleInput, "Консоль"); refreshDynamicLists() end)
+
+        addSectionHeader("История выполнения")
+        historyHolder = Instance.new("Frame"); historyHolder.Size = UDim2.new(1, -6, 0, 120); historyHolder.BackgroundTransparency = 1; historyHolder.ZIndex = 34; historyHolder.Parent = BodyScroll
+        Instance.new("UIListLayout", historyHolder).Padding = UDim.new(0, 4)
+        addSectionHeader("Уведомления")
+        notifHolder = Instance.new("Frame"); notifHolder.Size = UDim2.new(1, -6, 0, 120); notifHolder.BackgroundTransparency = 1; notifHolder.ZIndex = 34; notifHolder.Parent = BodyScroll
+        Instance.new("UIListLayout", notifHolder).Padding = UDim.new(0, 4)
+        refreshDynamicLists()
+
+    elseif state.activeTab == "UI" then
+        addSectionHeader("Кнопка «Открыть меню» (можно тянуть за уголок ◢)")
+        addStepControl("Ширина кнопки меню (px)", tostring(state.openBtnWidth),
+            function() state.openBtnWidth = math.clamp(state.openBtnWidth - 12, 96, 260); OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight) end,
+            function() state.openBtnWidth = math.clamp(state.openBtnWidth + 12, 96, 260); OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight) end)
+        addStepControl("Высота кнопки меню (px)", tostring(state.openBtnHeight),
+            function() state.openBtnHeight = math.clamp(state.openBtnHeight - 4, 28, 72); OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight) end,
+            function() state.openBtnHeight = math.clamp(state.openBtnHeight + 4, 28, 72); OpenBtnFrame.Size = UDim2.fromOffset(state.openBtnWidth, state.openBtnHeight) end)
+
+        addSectionHeader("Главное окно и плашки")
+        addLargeSwitch("Эффекты убийства", "Красивая анимация при каждом устранении", function() return flags.killEffectsEnabled end, function(v) flags.killEffectsEnabled = v end)
+        addLargeSwitch("Светлая тема", "Переключить между тёмной и светлой темой", function() return state.lightTheme end, function(v) state.lightTheme = v; applyTheme(); rebuildContent() end)
+        addLargeSwitch("Плашка FPS и пинга", "Можно свободно перетаскивать по экрану", function() return flags.telemetryHud end, function(v) flags.telemetryHud = v; TelemetryBanner.Visible = v and flags.uiIndicators end)
+        addLargeSwitch("Оптимизация FPS и анти-дым", "Убирает частицы, дым и лишние тени", function() return flags.fpsBoost end, function(v) applyFxOptimization(v) end)
+        addStepControl("Прозрачность окон", string.format("%.2f", state.uiTransparency),
+            function() state.uiTransparency = math.clamp(state.uiTransparency - 0.05, 0.0, 0.50); applyUiTransparency() end,
+            function() state.uiTransparency = math.clamp(state.uiTransparency + 0.05, 0.0, 0.50); applyUiTransparency() end)
+        addStepControl("Ширина главного меню", tostring(state.menuWidth),
+            function() state.menuWidth = math.clamp(state.menuWidth - 20, 340, 680); if not state.fullscreenConfig then MainFrame.Size = UDim2.fromOffset(state.menuWidth, state.menuHeight) end end,
+            function() state.menuWidth = math.clamp(state.menuWidth + 20, 340, 680); if not state.fullscreenConfig then MainFrame.Size = UDim2.fromOffset(state.menuWidth, state.menuHeight) end end)
+        addStepControl("Высота главного меню", tostring(state.menuHeight),
+            function() state.menuHeight = math.clamp(state.menuHeight - 20, 320, 580); if not state.fullscreenConfig then MainFrame.Size = UDim2.fromOffset(state.menuWidth, state.menuHeight) end end,
+            function() state.menuHeight = math.clamp(state.menuHeight + 20, 320, 580); if not state.fullscreenConfig then MainFrame.Size = UDim2.fromOffset(state.menuWidth, state.menuHeight) end end)
+
+        addActionButton("Сбросить позиции всех плашек", resetAllPositions, pal.accentSoft)
+        addActionButton("Свернуть меню", animateHideMenu)
+        addActionButton("Закрыть скрипт", function() if _G.AetherSuite_v7_Cleanup then pcall(_G.AetherSuite_v7_Cleanup) end end, pal.danger)
+    end
+
+    task.defer(function()
+        BodyScroll.CanvasSize = UDim2.new(0, 0, 0, BodyLayout.AbsoluteContentSize.Y + 18)
+    end)
+end
+
+applyUiTransparency = function()
+    local pal = getPalette()
+    MainFrame.BackgroundColor3 = pal.bg; MainFrame.BackgroundTransparency = state.uiTransparency
+    Sidebar.BackgroundColor3 = pal.panel; Sidebar.BackgroundTransparency = state.uiTransparency
+    OpenBtnFrame.BackgroundColor3 = pal.panel; OpenBtnFrame.BackgroundTransparency = state.uiTransparency
+end
+
+applyTheme = function()
+    local pal = getPalette()
+    applyUiTransparency()
+    MainStroke.Color = pal.accent; HeaderTitle.TextColor3 = pal.text; SideLabel.TextColor3 = pal.muted; FooterLabel.TextColor3 = pal.muted
+    SearchInput.BackgroundColor3 = pal.card; SearchInput.TextColor3 = pal.text
+    FullscreenConfigBtn.BackgroundColor3 = state.fullscreenConfig and pal.on or pal.accentSoft
+    FullscreenConfigBtn.TextColor3 = state.fullscreenConfig and Color3.fromRGB(14, 16, 26) or pal.text
+    HideBtn.BackgroundColor3 = pal.card; HideBtn.TextColor3 = pal.text
+    CloseBtn.BackgroundColor3 = pal.danger; CloseBtn.TextColor3 = Color3.new(1, 1, 1)
+    ResizeHandle.TextColor3 = pal.muted
+    ShowMenuButton.TextColor3 = pal.text; ShowMenuStroke.Color = pal.accent; OpenResizeHandle.TextColor3 = pal.muted
+
+    for id, btn in pairs(navButtons) do
+        local isSel = (id == state.activeTab)
+        TweenService:Create(btn, TweenInfo.new(0.16), {
+            BackgroundColor3 = isSel and pal.accent or pal.card,
+            TextColor3 = isSel and Color3.new(1, 1, 1) or pal.muted
+        }):Play()
+    end
+end
+
+rebuildNav = function()
+    for _, ch in ipairs(NavList:GetChildren()) do if ch:IsA("GuiObject") then ch:Destroy() end end
+    navButtons = {}
+    local defs = {
+        { id = "Home", label = "⌂  Главная" },
+        { id = "Aimbot", label = "◎  Аимбот" },
+        { id = "Visuals", label = "◈  Визуал" },
+        { id = "Movement", label = "➤  Движение" },
+        { id = "Configs", label = "★  Конфиги" },
+        { id = "Tools", label = "⌘  Скрипты" },
+        { id = "UI", label = "⚙  Интерфейс" }
+    }
+    for _, d in ipairs(defs) do
+        local b = Instance.new("TextButton")
+        b.Size = UDim2.new(1, -4, 0, 34); b.Font = Enum.Font.GothamBold; b.TextSize = 11; b.TextXAlignment = Enum.TextXAlignment.Left; b.AutoButtonColor = false
+        b.Text = "  " .. d.label; b.ZIndex = 33; b.Parent = NavList
+        Instance.new("UICorner", b).CornerRadius = UDim.new(0, 9)
+        b.MouseButton1Click:Connect(function() state.activeTab = d.id; applyTheme(); rebuildContent() end)
+        navButtons[d.id] = b
+    end
+    applyTheme()
+end
+
+SearchInput:GetPropertyChangedSignal("Text"):Connect(rebuildContent)
+FullscreenConfigBtn.MouseButton1Click:Connect(toggleFullscreenConfig)
+HideBtn.MouseButton1Click:Connect(animateHideMenu)
+ShowMenuButton.MouseButton1Click:Connect(animateShowMenu)
+CloseBtn.MouseButton1Click:Connect(function() if _G.AetherSuite_v7_Cleanup then pcall(_G.AetherSuite_v7_Cleanup) end end)
+
+--============================================================
+-- Main Loop & Cleanup
+--============================================================
+local fpsAccum, fpsFrames, fpsAvg = 0, 0, 60
+
+connections[#connections + 1] = RunService.RenderStepped:Connect(function(dt)
+    if not alive then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+
+    fpsFrames += 1; fpsAccum += dt
+    if fpsAccum >= 0.5 then fpsAvg = math.floor((fpsFrames / fpsAccum) + 0.5); fpsFrames = 0; fpsAccum = 0 end
+
+    if scanDirty or (os.clock() - lastScan) >= settings.scanInterval then scanTargets(false) end
+    updateVisuals(cam)
+    updateMovementAndFx(cam)
+
+    local now = os.clock()
+    if (now - lastTelemetryTick) >= 1.0 then
+        lastTelemetryTick = now
+        if flags.uiIndicators and flags.telemetryHud then
+            local pingVal = 0
+            pcall(function() pingVal = math.floor(Stats.Network.ServerStatsItem["Data Ping"]:GetValue() + 0.5) end)
+            TelemetryBanner.Visible = true
+            TelemetryText.Text = string.format("FPS: %d  |  Пинг: %d мс  |  Игроки: %d/%d  |  Аим: %s",
+                fpsAvg, pingVal, #Players:GetPlayers(), Players.MaxPlayers, flags.aimbotEnabled and "ВКЛ" or "ВЫКЛ")
+        else
+            TelemetryBanner.Visible = false
+        end
+    end
+
+    if flags.autoRefresh and (now - lastUiTick) >= settings.refreshInterval then
+        lastUiTick = now
+        if state.activeTab == "Tools" and not state.hidden and MainFrame.Visible then refreshDynamicLists() end
+    end
+end)
+
+_G.AetherSuite_v7_Cleanup = function()
+    alive = false; flags.noclipTestMap = false; syncTestNoClip()
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for m in pairs(overlays) do destroyTargetOverlay(m) end
+    if flags.fpsBoost then applyFxOptimization(false) end
+    pcall(function() ScreenGui:Destroy() end)
+    _G.AetherSuite_v7_Cleanup = nil
+end
+
+rebuildNav()
+rebuildContent()
+scanTargets(true)
+pushNotification("Aether Suite v7.4", "Эффекты убийств и плавные анимации готовы!", "ok")
+
+task.spawn(function()
+    local barTw = TweenService:Create(SplashBarFill, TweenInfo.new(0.45, Enum.EasingStyle.Quart, Enum.EasingDirection.Out), { Size = UDim2.new(1, 0, 1, 0) })
+    barTw:Play(); barTw.Completed:Wait()
+    local fadeTw = TweenService:Create(SplashOverlay, TweenInfo.new(0.22, Enum.EasingStyle.Quad, Enum.EasingDirection.In), { Position = UDim2.new(0.5, 0, 0.42, 0) })
+    fadeTw:Play(); fadeTw.Completed:Wait()
+    SplashOverlay.Visible = false
+    animateShowMenu()
+end)
