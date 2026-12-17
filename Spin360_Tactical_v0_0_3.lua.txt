@@ -1,0 +1,869 @@
+--[=[
+    SPINBOT 360° & TACTICAL SUITE v0.0.3 (Mobile-First & Responsive UI)
+    Fixes in v0.0.3:
+      - Responsive sizing on small/mobile screens (clamps width & height to viewport so it never fills whole screen).
+      - Reliable drag support for both Touch and Mouse across Main panel and floating Open button.
+      - Working "—" (minimize) and "✕" (close/cleanup) buttons with proper ZIndex & Active/InputBegan handling.
+      - Keeps v0.0.2 smart Auto-Fire (only visible & aligned in aim cone), Aimbot, Spin 360°, ESP (HP & Distance), and Speedhack.
+]=]
+
+if _G.Spin360_v001_Cleanup then pcall(_G.Spin360_v001_Cleanup) end
+if _G.Spin360_v002_Cleanup then pcall(_G.Spin360_v002_Cleanup) end
+if _G.Spin360_v003_Cleanup then pcall(_G.Spin360_v003_Cleanup) end
+
+local Players = game:GetService("Players")
+local Workspace = game:GetService("Workspace")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local TweenService = game:GetService("TweenService")
+local VirtualInputManager = pcall(function() return game:GetService("VirtualInputManager") end) and game:GetService("VirtualInputManager") or nil
+
+local LocalPlayer = Players.LocalPlayer
+local PlayerGui = LocalPlayer:WaitForChild("PlayerGui")
+
+local alive = true
+local connections = {}
+local lastShotTime = 0
+local lastScan = 0
+local targetCache = {}
+local espObjects = {}
+local baseWalkSpeed = 16
+
+local flags = {
+    spinEnabled = false,
+    aimbotEnabled = false,
+    aimShowFov = true,
+    aimVisibleOnly = true,
+    teamCheck = true,
+    npcTargets = false,
+
+    autoFireEnabled = false,
+    fireOnlyWhenVisible = true,
+
+    espEnabled = true,
+    espHp = true,
+    espDistance = true,
+    espNames = true,
+    hideTeammates = false,
+
+    speedhackEnabled = false
+}
+
+local settings = {
+    spinSpeed = 16,
+    aimFov = 120,
+    aimSmooth = 0.24,
+    aimMaxDist = 550,
+    aimPart = "Head",
+
+    fireCooldown = 0.5,
+    fireConePx = 36,
+
+    espMaxDist = 1200,
+    speedValue = 32
+}
+
+local COLORS = {
+    Enemy = Color3.fromRGB(255, 76, 98),
+    Ally = Color3.fromRGB(28, 224, 198),
+    Npc = Color3.fromRGB(255, 178, 64),
+    Fov = Color3.fromRGB(168, 98, 255),
+    HpHigh = Color3.fromRGB(72, 236, 132),
+    HpMid = Color3.fromRGB(255, 206, 68),
+    HpLow = Color3.fromRGB(255, 78, 84)
+}
+
+local function isTeammate(player)
+    if not player or player == LocalPlayer then return true end
+    if not LocalPlayer.Neutral and not player.Neutral then
+        if LocalPlayer.Team and player.Team then
+            return LocalPlayer.Team == player.Team
+        end
+        if LocalPlayer.TeamColor and player.TeamColor then
+            return LocalPlayer.TeamColor == player.TeamColor
+        end
+    end
+    return false
+end
+
+local function getCharacterParts(model)
+    if not model or not model.Parent or not model:IsA("Model") then return nil, nil end
+    local hum = model:FindFirstChildOfClass("Humanoid")
+    if not hum then return nil, nil end
+    local root = model:FindFirstChild("HumanoidRootPart")
+        or model:FindFirstChild("UpperTorso")
+        or model:FindFirstChild("Torso")
+        or model:FindFirstChild("Head")
+        or hum.RootPart
+    if not root then return nil, nil end
+    return hum, root
+end
+
+local function getAimPart(model, root)
+    local p = model:FindFirstChild(settings.aimPart)
+    if p and p:IsA("BasePart") then return p end
+    local head = model:FindFirstChild("Head")
+    if head and head:IsA("BasePart") then return head end
+    return root
+end
+
+local function hasLineOfSight(camPos, targetPos, targetModel, myChar)
+    local params = RaycastParams.new()
+    params.FilterType = Enum.RaycastFilterType.Exclude
+    local ignore = {}
+    if myChar then table.insert(ignore, myChar) end
+    params.FilterDescendantsInstances = ignore
+
+    local dir = targetPos - camPos
+    if dir.Magnitude <= 0.1 then return true end
+    local result = Workspace:Raycast(camPos, dir, params)
+    if not result then return true end
+    return result.Instance and result.Instance:IsDescendantOf(targetModel)
+end
+
+local function refreshTargetCache(force)
+    local now = os.clock()
+    if not force and (now - lastScan) < 0.3 then return end
+    lastScan = now
+
+    local list = {}
+    local seen = {}
+    local myChar = LocalPlayer.Character
+
+    for _, plr in ipairs(Players:GetPlayers()) do
+        if plr ~= LocalPlayer and plr.Character then
+            local hum, root = getCharacterParts(plr.Character)
+            if hum and root then
+                seen[plr.Character] = true
+                table.insert(list, {
+                    model = plr.Character,
+                    hum = hum,
+                    root = root,
+                    player = plr,
+                    isNpc = false
+                })
+            end
+        end
+    end
+
+    if flags.npcTargets or flags.espEnabled then
+        for _, inst in ipairs(Workspace:GetDescendants()) do
+            if inst:IsA("Model") and inst ~= myChar and not seen[inst] and not Players:GetPlayerFromCharacter(inst) then
+                local hum, root = getCharacterParts(inst)
+                if hum and root then
+                    seen[inst] = true
+                    table.insert(list, {
+                        model = inst,
+                        hum = hum,
+                        root = root,
+                        player = nil,
+                        isNpc = true
+                    })
+                end
+            end
+        end
+    end
+
+    for m, obj in pairs(espObjects) do
+        if not seen[m] or not m.Parent then
+            pcall(function() obj.holder:Destroy() end)
+            espObjects[m] = nil
+        end
+    end
+
+    targetCache = list
+end
+
+local function fireWeaponOnce()
+    local char = LocalPlayer.Character
+    local tool = char and char:FindFirstChildOfClass("Tool")
+    if tool then
+        pcall(function() tool:Activate() end)
+    end
+    if type(mouse1click) == "function" then
+        pcall(mouse1click)
+        return
+    end
+    if VirtualInputManager then
+        local cam = Workspace.CurrentCamera
+        local vp = cam and cam.ViewportSize or Vector2.new(1280, 720)
+        pcall(function()
+            VirtualInputManager:SendMouseButtonEvent(vp.X * 0.5, vp.Y * 0.5, 0, true, game, 1)
+            task.wait(0.025)
+            VirtualInputManager:SendMouseButtonEvent(vp.X * 0.5, vp.Y * 0.5, 0, false, game, 1)
+        end)
+    end
+end
+
+-- Smooth & reliable drag for Touch + Mouse
+local function attachDrag(handle, targetFrame)
+    local activeInput = nil
+    local dragStartPos = nil
+    local frameStartPos = nil
+
+    connections[#connections + 1] = handle.InputBegan:Connect(function(input)
+        if activeInput then return end
+        if input.UserInputType == Enum.UserInputType.MouseButton1 or input.UserInputType == Enum.UserInputType.Touch then
+            activeInput = input
+            dragStartPos = Vector2.new(input.Position.X, input.Position.Y)
+            frameStartPos = targetFrame.Position
+        end
+    end)
+
+    connections[#connections + 1] = UserInputService.InputChanged:Connect(function(input)
+        if activeInput and input == activeInput then
+            local cur = Vector2.new(input.Position.X, input.Position.Y)
+            local delta = cur - dragStartPos
+            local vp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(800, 600)
+            local newX = math.clamp(frameStartPos.X.Offset + delta.X, 6, math.max(6, vp.X - targetFrame.AbsoluteSize.X - 6))
+            local newY = math.clamp(frameStartPos.Y.Offset + delta.Y, 6, math.max(6, vp.Y - targetFrame.AbsoluteSize.Y - 6))
+            targetFrame.Position = UDim2.fromOffset(newX, newY)
+        end
+    end)
+
+    connections[#connections + 1] = UserInputService.InputEnded:Connect(function(input)
+        if activeInput and input == activeInput then
+            activeInput = nil
+            dragStartPos = nil
+            frameStartPos = nil
+        end
+    end)
+end
+
+--============================================================
+-- GUI Setup (Compact & Mobile-Safe)
+--============================================================
+local oldGui = PlayerGui:FindFirstChild("Spin360_v003_Gui")
+if oldGui then oldGui:Destroy() end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "Spin360_v003_Gui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.IgnoreGuiInset = true
+ScreenGui.DisplayOrder = 1500
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = PlayerGui
+
+local C = {
+    bg = Color3.fromRGB(14, 15, 24),
+    panel = Color3.fromRGB(22, 24, 38),
+    card = Color3.fromRGB(30, 32, 50),
+    cardOn = Color3.fromRGB(25, 56, 48),
+    accent = Color3.fromRGB(168, 98, 255),
+    on = Color3.fromRGB(64, 224, 152),
+    off = Color3.fromRGB(92, 92, 114),
+    danger = Color3.fromRGB(244, 78, 102),
+    text = Color3.fromRGB(245, 245, 255),
+    muted = Color3.fromRGB(150, 152, 182)
+}
+
+local EspLayer = Instance.new("Frame")
+EspLayer.Name = "EspLayer"
+EspLayer.Size = UDim2.fromScale(1, 1)
+EspLayer.BackgroundTransparency = 1
+EspLayer.ZIndex = 4
+EspLayer.Parent = ScreenGui
+
+local function getOrCreateEsp(model)
+    if espObjects[model] then return espObjects[model] end
+
+    local holder = Instance.new("Frame")
+    holder.BackgroundTransparency = 1
+    holder.Visible = false
+    holder.ZIndex = 5
+    holder.Parent = EspLayer
+
+    local boxStroke = Instance.new("UIStroke")
+    boxStroke.Thickness = 1.4
+    boxStroke.Parent = holder
+
+    local nameLbl = Instance.new("TextLabel")
+    nameLbl.AnchorPoint = Vector2.new(0.5, 1)
+    nameLbl.Position = UDim2.new(0.5, 0, 0, -3)
+    nameLbl.Size = UDim2.fromOffset(220, 15)
+    nameLbl.BackgroundTransparency = 1
+    nameLbl.Font = Enum.Font.GothamBold
+    nameLbl.TextSize = 11
+    nameLbl.TextStrokeTransparency = 0.2
+    nameLbl.ZIndex = 6
+    nameLbl.Parent = holder
+
+    local distLbl = Instance.new("TextLabel")
+    distLbl.AnchorPoint = Vector2.new(0.5, 0)
+    distLbl.Position = UDim2.new(0.5, 0, 1, 2)
+    distLbl.Size = UDim2.fromOffset(220, 14)
+    distLbl.BackgroundTransparency = 1
+    distLbl.Font = Enum.Font.GothamBold
+    distLbl.TextSize = 10
+    distLbl.TextColor3 = Color3.fromRGB(235, 238, 255)
+    distLbl.TextStrokeTransparency = 0.2
+    distLbl.ZIndex = 6
+    distLbl.Parent = holder
+
+    local hpBack = Instance.new("Frame")
+    hpBack.Position = UDim2.fromOffset(-7, 0)
+    hpBack.Size = UDim2.new(0, 4, 1, 0)
+    hpBack.BackgroundColor3 = Color3.fromRGB(16, 18, 28)
+    hpBack.BorderSizePixel = 0
+    hpBack.ZIndex = 6
+    hpBack.Parent = holder
+
+    local hpFill = Instance.new("Frame")
+    hpFill.AnchorPoint = Vector2.new(0, 1)
+    hpFill.Position = UDim2.new(0, 0, 1, 0)
+    hpFill.Size = UDim2.fromScale(1, 1)
+    hpFill.BorderSizePixel = 0
+    hpFill.ZIndex = 7
+    hpFill.Parent = hpBack
+
+    local obj = {
+        holder = holder,
+        boxStroke = boxStroke,
+        nameLbl = nameLbl,
+        distLbl = distLbl,
+        hpBack = hpBack,
+        hpFill = hpFill
+    }
+    espObjects[model] = obj
+    return obj
+end
+
+local FovCircle = Instance.new("Frame")
+FovCircle.AnchorPoint = Vector2.new(0.5, 0.5)
+FovCircle.Position = UDim2.fromScale(0.5, 0.5)
+FovCircle.Size = UDim2.fromOffset(settings.aimFov * 2, settings.aimFov * 2)
+FovCircle.BackgroundTransparency = 1
+FovCircle.Visible = false
+FovCircle.ZIndex = 5
+FovCircle.Parent = ScreenGui
+Instance.new("UICorner", FovCircle).CornerRadius = UDim.new(1, 0)
+local fovStroke = Instance.new("UIStroke", FovCircle)
+fovStroke.Color = COLORS.Fov
+fovStroke.Thickness = 1.4
+fovStroke.Transparency = 0.3
+
+-- Compact Floating Reopen Button (easy to tap & drag on mobile)
+local OpenBtn = Instance.new("TextButton")
+OpenBtn.Size = UDim2.fromOffset(126, 36)
+OpenBtn.Position = UDim2.fromOffset(14, 76)
+OpenBtn.BackgroundColor3 = C.panel
+OpenBtn.Font = Enum.Font.GothamBold
+OpenBtn.TextSize = 11.5
+OpenBtn.TextColor3 = C.text
+OpenBtn.Text = "⟳ Spin v0.0.3"
+OpenBtn.Visible = false
+OpenBtn.Active = true
+OpenBtn.ZIndex = 40
+OpenBtn.Parent = ScreenGui
+Instance.new("UICorner", OpenBtn).CornerRadius = UDim.new(0, 10)
+local openStroke = Instance.new("UIStroke", OpenBtn)
+openStroke.Color = C.accent
+openStroke.Thickness = 1.5
+attachDrag(OpenBtn, OpenBtn)
+
+-- Compute responsive compact window size that fits any phone or PC screen
+local initVp = Workspace.CurrentCamera and Workspace.CurrentCamera.ViewportSize or Vector2.new(844, 390)
+local winW = math.clamp(math.floor(initVp.X * 0.44), 240, 300)
+local winH = math.clamp(math.floor(initVp.Y * 0.72), 210, 360)
+local startX = math.max(10, math.floor((initVp.X - winW) * 0.5))
+local startY = math.max(10, math.floor((initVp.Y - winH) * 0.5))
+
+local Main = Instance.new("Frame")
+Main.Size = UDim2.fromOffset(winW, winH)
+Main.Position = UDim2.fromOffset(startX, startY)
+Main.BackgroundColor3 = C.bg
+Main.BackgroundTransparency = 0.04
+Main.Active = true
+Main.ClipsDescendants = true
+Main.ZIndex = 20
+Main.Parent = ScreenGui
+Instance.new("UICorner", Main).CornerRadius = UDim.new(0, 13)
+local mainStroke = Instance.new("UIStroke", Main)
+mainStroke.Color = C.accent
+mainStroke.Thickness = 1.6
+
+-- Drag Handle Top Bar
+local Header = Instance.new("Frame")
+Header.Size = UDim2.new(1, 0, 0, 40)
+Header.BackgroundColor3 = C.panel
+Header.BorderSizePixel = 0
+Header.Active = true
+Header.ZIndex = 22
+Header.Parent = Main
+Instance.new("UICorner", Header).CornerRadius = UDim.new(0, 13)
+attachDrag(Header, Main)
+
+local Title = Instance.new("TextLabel")
+Title.Size = UDim2.new(1, -84, 1, 0)
+Title.Position = UDim2.fromOffset(10, 0)
+Title.BackgroundTransparency = 1
+Title.Font = Enum.Font.GothamBold
+Title.TextSize = 11.5
+Title.TextXAlignment = Enum.TextXAlignment.Left
+Title.TextColor3 = C.text
+Title.Text = "⟳ SPIN v0.0.3 (Тяни)"
+Title.ZIndex = 23
+Title.Parent = Header
+
+local HideBtn = Instance.new("TextButton")
+HideBtn.Size = UDim2.fromOffset(34, 28)
+HideBtn.Position = UDim2.new(1, -74, 0.5, -14)
+HideBtn.BackgroundColor3 = C.card
+HideBtn.Font = Enum.Font.GothamBold
+HideBtn.TextSize = 14
+HideBtn.TextColor3 = C.text
+HideBtn.Text = "—"
+HideBtn.Active = true
+HideBtn.ZIndex = 26
+HideBtn.Parent = Header
+Instance.new("UICorner", HideBtn).CornerRadius = UDim.new(0, 7)
+
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.fromOffset(34, 28)
+CloseBtn.Position = UDim2.new(1, -37, 0.5, -14)
+CloseBtn.BackgroundColor3 = C.danger
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 12
+CloseBtn.TextColor3 = Color3.new(1, 1, 1)
+CloseBtn.Text = "✕"
+CloseBtn.Active = true
+CloseBtn.ZIndex = 26
+CloseBtn.Parent = Header
+Instance.new("UICorner", CloseBtn).CornerRadius = UDim.new(0, 7)
+
+local List = Instance.new("ScrollingFrame")
+List.Size = UDim2.new(1, -14, 1, -48)
+List.Position = UDim2.fromOffset(7, 44)
+List.BackgroundTransparency = 1
+List.ScrollBarThickness = 4
+List.ScrollingDirection = Enum.ScrollingDirection.Y
+List.CanvasSize = UDim2.new(0, 0, 0, 0)
+List.AutomaticCanvasSize = Enum.AutomaticSize.Y
+List.Active = true
+List.ZIndex = 21
+List.Parent = Main
+local layout = Instance.new("UIListLayout", List)
+layout.Padding = UDim.new(0, 6)
+
+local function addHeader(txt)
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -4, 0, 16)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 9.5
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = C.accent
+    lbl.Text = string.upper(txt)
+    lbl.ZIndex = 22
+    lbl.Parent = List
+end
+
+local function addToggle(label, desc, getter, setter)
+    local btn = Instance.new("TextButton")
+    btn.Size = UDim2.new(1, -6, 0, 40)
+    btn.AutoButtonColor = false
+    btn.Text = ""
+    btn.Active = true
+    btn.ZIndex = 22
+    btn.Parent = List
+    Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 9)
+    local st = Instance.new("UIStroke", btn)
+    st.Thickness = 1.1
+
+    local t = Instance.new("TextLabel")
+    t.Size = UDim2.new(1, -64, 0, 16)
+    t.Position = UDim2.fromOffset(9, 4)
+    t.BackgroundTransparency = 1
+    t.Font = Enum.Font.GothamBold
+    t.TextSize = 10.5
+    t.TextXAlignment = Enum.TextXAlignment.Left
+    t.TextColor3 = C.text
+    t.Text = label
+    t.ZIndex = 23
+    t.Parent = btn
+
+    local s = Instance.new("TextLabel")
+    s.Size = UDim2.new(1, -64, 0, 13)
+    s.Position = UDim2.fromOffset(9, 21)
+    s.BackgroundTransparency = 1
+    s.Font = Enum.Font.Gotham
+    s.TextSize = 9
+    s.TextXAlignment = Enum.TextXAlignment.Left
+    s.TextColor3 = C.muted
+    s.Text = desc
+    s.ZIndex = 23
+    s.Parent = btn
+
+    local pill = Instance.new("Frame")
+    pill.AnchorPoint = Vector2.new(1, 0.5)
+    pill.Position = UDim2.new(1, -7, 0.5, 0)
+    pill.Size = UDim2.fromOffset(46, 22)
+    pill.ZIndex = 23
+    pill.Parent = btn
+    Instance.new("UICorner", pill).CornerRadius = UDim.new(0, 7)
+
+    local pillLbl = Instance.new("TextLabel")
+    pillLbl.Size = UDim2.fromScale(1, 1)
+    pillLbl.BackgroundTransparency = 1
+    pillLbl.Font = Enum.Font.GothamBold
+    pillLbl.TextSize = 9.5
+    pillLbl.TextColor3 = Color3.fromRGB(14, 16, 26)
+    pillLbl.ZIndex = 24
+    pillLbl.Parent = pill
+
+    local function paint(anim)
+        local on = getter()
+        pillLbl.Text = on and "ВКЛ" or "ВЫКЛ"
+        if anim then
+            TweenService:Create(btn, TweenInfo.new(0.14), { BackgroundColor3 = on and C.cardOn or C.card }):Play()
+            TweenService:Create(st, TweenInfo.new(0.14), { Color = on and C.on or Color3.fromRGB(54, 52, 78) }):Play()
+            TweenService:Create(pill, TweenInfo.new(0.14), { BackgroundColor3 = on and C.on or C.off }):Play()
+        else
+            btn.BackgroundColor3 = on and C.cardOn or C.card
+            st.Color = on and C.on or Color3.fromRGB(54, 52, 78)
+            pill.BackgroundColor3 = on and C.on or C.off
+        end
+    end
+    paint(false)
+    btn.MouseButton1Click:Connect(function()
+        setter(not getter())
+        paint(true)
+    end)
+end
+
+local function addCooldownSelector()
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -6, 0, 34)
+    row.BackgroundColor3 = C.card
+    row.ZIndex = 22
+    row.Parent = List
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 9)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(0.42, 0, 1, 0)
+    lbl.Position = UDim2.fromOffset(9, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 10
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = C.text
+    lbl.Text = "КД:"
+    lbl.ZIndex = 23
+    lbl.Parent = row
+
+    local b05 = Instance.new("TextButton")
+    b05.Size = UDim2.fromOffset(62, 24)
+    b05.Position = UDim2.new(1, -134, 0.5, -12)
+    b05.Font = Enum.Font.GothamBold
+    b05.TextSize = 9.5
+    b05.Text = "0.5 сек"
+    b05.Active = true
+    b05.ZIndex = 23
+    b05.Parent = row
+    Instance.new("UICorner", b05).CornerRadius = UDim.new(0, 7)
+
+    local b10 = Instance.new("TextButton")
+    b10.Size = UDim2.fromOffset(62, 24)
+    b10.Position = UDim2.new(1, -66, 0.5, -12)
+    b10.Font = Enum.Font.GothamBold
+    b10.TextSize = 9.5
+    b10.Text = "1.0 сек"
+    b10.Active = true
+    b10.ZIndex = 23
+    b10.Parent = row
+    Instance.new("UICorner", b10).CornerRadius = UDim.new(0, 7)
+
+    local function paint()
+        local is05 = (settings.fireCooldown <= 0.6)
+        b05.BackgroundColor3 = is05 and C.on or C.panel
+        b05.TextColor3 = is05 and Color3.fromRGB(14, 16, 26) or C.muted
+        b10.BackgroundColor3 = (not is05) and C.on or C.panel
+        b10.TextColor3 = (not is05) and Color3.fromRGB(14, 16, 26) or C.muted
+    end
+    paint()
+
+    b05.MouseButton1Click:Connect(function() settings.fireCooldown = 0.5; paint() end)
+    b10.MouseButton1Click:Connect(function() settings.fireCooldown = 1.0; paint() end)
+end
+
+local function addStepper(label, getter, onDec, onInc)
+    local row = Instance.new("Frame")
+    row.Size = UDim2.new(1, -6, 0, 34)
+    row.BackgroundColor3 = C.card
+    row.ZIndex = 22
+    row.Parent = List
+    Instance.new("UICorner", row).CornerRadius = UDim.new(0, 9)
+
+    local lbl = Instance.new("TextLabel")
+    lbl.Size = UDim2.new(1, -84, 1, 0)
+    lbl.Position = UDim2.fromOffset(9, 0)
+    lbl.BackgroundTransparency = 1
+    lbl.Font = Enum.Font.GothamBold
+    lbl.TextSize = 10
+    lbl.TextXAlignment = Enum.TextXAlignment.Left
+    lbl.TextColor3 = C.text
+    lbl.Text = label .. ": " .. tostring(getter())
+    lbl.ZIndex = 23
+    lbl.Parent = row
+
+    local dec = Instance.new("TextButton")
+    dec.Size = UDim2.fromOffset(30, 24)
+    dec.Position = UDim2.new(1, -68, 0.5, -12)
+    dec.BackgroundColor3 = C.panel
+    dec.Font = Enum.Font.GothamBold
+    dec.TextSize = 14
+    dec.TextColor3 = C.text
+    dec.Text = "-"
+    dec.Active = true
+    dec.ZIndex = 23
+    dec.Parent = row
+    Instance.new("UICorner", dec).CornerRadius = UDim.new(0, 6)
+
+    local inc = Instance.new("TextButton")
+    inc.Size = UDim2.fromOffset(30, 24)
+    inc.Position = UDim2.new(1, -34, 0.5, -12)
+    inc.BackgroundColor3 = C.accent
+    inc.Font = Enum.Font.GothamBold
+    inc.TextSize = 14
+    inc.TextColor3 = Color3.new(1, 1, 1)
+    inc.Text = "+"
+    inc.Active = true
+    inc.ZIndex = 23
+    inc.Parent = row
+    Instance.new("UICorner", inc).CornerRadius = UDim.new(0, 6)
+
+    dec.MouseButton1Click:Connect(function() onDec(); lbl.Text = label .. ": " .. tostring(getter()) end)
+    inc.MouseButton1Click:Connect(function() onInc(); lbl.Text = label .. ": " .. tostring(getter()) end)
+end
+
+addHeader("Аимбот и крутилка")
+addToggle("Аимбот", "Плавная наводка в FOV", function() return flags.aimbotEnabled end, function(v) flags.aimbotEnabled = v end)
+addToggle("Круг FOV", "Показать радиус аима", function() return flags.aimShowFov end, function(v) flags.aimShowFov = v end)
+addStepper("FOV (px)", function() return settings.aimFov end, function() settings.aimFov = math.max(40, settings.aimFov - 15) end, function() settings.aimFov = math.min(300, settings.aimFov + 15) end)
+addStepper("Плавность", function() return string.format("%.2f", settings.aimSmooth) end, function() settings.aimSmooth = math.max(0.06, settings.aimSmooth - 0.04) end, function() settings.aimSmooth = math.min(0.90, settings.aimSmooth + 0.04) end)
+addToggle("Крутилка 360°", "Вращение персонажа", function() return flags.spinEnabled end, function(v) flags.spinEnabled = v end)
+addStepper("Скор. крутилки", function() return settings.spinSpeed end, function() settings.spinSpeed = math.max(4, settings.spinSpeed - 4) end, function() settings.spinSpeed = math.min(60, settings.spinSpeed + 4) end)
+
+addHeader("Автострельба")
+addToggle("Автострельба", "Только по видимой цели в прицеле", function() return flags.autoFireEnabled end, function(v) flags.autoFireEnabled = v end)
+addToggle("Только видимые", "Не стрелять через стены", function() return flags.fireOnlyWhenVisible end, function(v) flags.fireOnlyWhenVisible = v end)
+addCooldownSelector()
+
+addHeader("ESP (ХП и дистанция)")
+addToggle("ESP", "Рамка, ХП и дистанция", function() return flags.espEnabled end, function(v) flags.espEnabled = v end)
+addToggle("ХП цели", "Полоска и число здоровья", function() return flags.espHp end, function(v) flags.espHp = v end)
+addToggle("Дистанция", "Расстояние в метрах", function() return flags.espDistance end, function(v) flags.espDistance = v end)
+addToggle("Скрыть союзников", "Игнор своей команды", function() return flags.hideTeammates end, function(v) flags.hideTeammates = v end)
+addToggle("Цели NPC", "Включать ботов", function() return flags.npcTargets end, function(v) flags.npcTargets = v end)
+
+addHeader("Движение")
+addToggle("Спидхак", "Ускорение бега", function() return flags.speedhackEnabled end, function(v)
+    flags.speedhackEnabled = v
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum then hum.WalkSpeed = v and settings.speedValue or baseWalkSpeed end
+end)
+addStepper("Скорость бега", function() return settings.speedValue end, function()
+    settings.speedValue = math.max(16, settings.speedValue - 4)
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum and flags.speedhackEnabled then hum.WalkSpeed = settings.speedValue end
+end, function()
+    settings.speedValue = math.min(96, settings.speedValue + 4)
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum and flags.speedhackEnabled then hum.WalkSpeed = settings.speedValue end
+end)
+
+local function minimizeMenu()
+    Main.Visible = false
+    OpenBtn.Visible = true
+end
+
+local function restoreMenu()
+    OpenBtn.Visible = false
+    Main.Visible = true
+end
+
+HideBtn.MouseButton1Click:Connect(minimizeMenu)
+HideBtn.Activated:Connect(minimizeMenu)
+OpenBtn.MouseButton1Click:Connect(restoreMenu)
+OpenBtn.Activated:Connect(restoreMenu)
+CloseBtn.MouseButton1Click:Connect(function()
+    if _G.Spin360_v003_Cleanup then pcall(_G.Spin360_v003_Cleanup) end
+end)
+CloseBtn.Activated:Connect(function()
+    if _G.Spin360_v003_Cleanup then pcall(_G.Spin360_v003_Cleanup) end
+end)
+
+connections[#connections + 1] = RunService.RenderStepped:Connect(function(dt)
+    if not alive then return end
+    local cam = Workspace.CurrentCamera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local screenCenter = Vector2.new(vp.X * 0.5, vp.Y * 0.5)
+    local myChar = LocalPlayer.Character
+
+    refreshTargetCache(false)
+
+    if flags.speedhackEnabled and myChar then
+        local hum = myChar:FindFirstChildOfClass("Humanoid")
+        if hum and hum.WalkSpeed ~= settings.speedValue then
+            hum.WalkSpeed = settings.speedValue
+        end
+    end
+
+    if flags.spinEnabled and myChar then
+        local root = myChar:FindFirstChild("HumanoidRootPart")
+        local hum = myChar:FindFirstChildOfClass("Humanoid")
+        if root and hum and hum.Health > 0 and not root.Anchored then
+            local pos = root.Position
+            local _, currentYaw, _ = root.CFrame:ToOrientation()
+            root.CFrame = CFrame.new(pos) * CFrame.Angles(0, currentYaw + settings.spinSpeed * dt, 0)
+        end
+    end
+
+    if flags.aimbotEnabled and flags.aimShowFov then
+        FovCircle.Visible = true
+        FovCircle.Position = UDim2.fromOffset(screenCenter.X, screenCenter.Y)
+        FovCircle.Size = UDim2.fromOffset(settings.aimFov * 2, settings.aimFov * 2)
+    else
+        FovCircle.Visible = false
+    end
+
+    local bestAimPos = nil
+    local bestFovDist = settings.aimFov
+
+    if flags.aimbotEnabled then
+        for _, item in ipairs(targetCache) do
+            if item.hum.Health > 0 then
+                local ally = (not item.isNpc) and isTeammate(item.player) or false
+                local allowed = (not ally or not flags.teamCheck) and (not item.isNpc or flags.npcTargets)
+                if allowed then
+                    local aimP = getAimPart(item.model, item.root)
+                    local worldDist = (aimP.Position - cam.CFrame.Position).Magnitude
+                    if worldDist <= settings.aimMaxDist then
+                        local sp, onScreen = cam:WorldToViewportPoint(aimP.Position)
+                        if onScreen and sp.Z > 0 then
+                            local d2d = (Vector2.new(sp.X, sp.Y) - screenCenter).Magnitude
+                            if d2d <= bestFovDist then
+                                if (not flags.aimVisibleOnly) or hasLineOfSight(cam.CFrame.Position, aimP.Position, item.model, myChar) then
+                                    bestFovDist = d2d
+                                    bestAimPos = aimP.Position
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if bestAimPos then
+            local targetCf = CFrame.lookAt(cam.CFrame.Position, bestAimPos)
+            cam.CFrame = cam.CFrame:Lerp(targetCf, math.clamp(settings.aimSmooth, 0.05, 0.95))
+        end
+    end
+
+    if flags.autoFireEnabled then
+        local readyToFire = false
+        for _, item in ipairs(targetCache) do
+            if item.hum.Health > 0 then
+                local ally = (not item.isNpc) and isTeammate(item.player) or false
+                local allowed = (not ally or not flags.teamCheck) and (not item.isNpc or flags.npcTargets)
+                if allowed then
+                    local aimP = getAimPart(item.model, item.root)
+                    local sp, onScreen = cam:WorldToViewportPoint(aimP.Position)
+                    if onScreen and sp.Z > 0 then
+                        local d2d = (Vector2.new(sp.X, sp.Y) - screenCenter).Magnitude
+                        if d2d <= settings.fireConePx then
+                            local seenOk = (not flags.fireOnlyWhenVisible) or hasLineOfSight(cam.CFrame.Position, aimP.Position, item.model, myChar)
+                            if seenOk then
+                                readyToFire = true
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+        end
+
+        if readyToFire then
+            local now = os.clock()
+            if (now - lastShotTime) >= settings.fireCooldown then
+                lastShotTime = now
+                task.spawn(fireWeaponOnce)
+            end
+        end
+    end
+
+    if not flags.espEnabled then
+        for _, obj in pairs(espObjects) do
+            obj.holder.Visible = false
+        end
+    else
+        local activeModels = {}
+        for _, item in ipairs(targetCache) do
+            local hp = math.max(0, item.hum.Health)
+            local ally = (not item.isNpc) and isTeammate(item.player) or false
+            local show = (hp > 0) and (not ally or not flags.hideTeammates) and (not item.isNpc or flags.npcTargets or flags.espEnabled)
+
+            local dist = (item.root.Position - cam.CFrame.Position).Magnitude
+            if show and dist <= settings.espMaxDist then
+                local spRoot, onRoot = cam:WorldToViewportPoint(item.root.Position)
+                local spHead, _ = cam:WorldToViewportPoint(item.root.Position + Vector3.new(0, 2.3, 0))
+                local spFoot, _ = cam:WorldToViewportPoint(item.root.Position - Vector3.new(0, 2.8, 0))
+
+                if onRoot and spRoot.Z > 0 then
+                    activeModels[item.model] = true
+                    local obj = getOrCreateEsp(item.model)
+                    local h = math.clamp(math.abs(spFoot.Y - spHead.Y), 16, 260)
+                    local w = math.clamp(h * 0.58, 12, 180)
+                    local col = item.isNpc and COLORS.Npc or (ally and COLORS.Ally or COLORS.Enemy)
+
+                    obj.holder.Visible = true
+                    obj.holder.Position = UDim2.fromOffset(spRoot.X - w * 0.5, spRoot.Y - h * 0.5)
+                    obj.holder.Size = UDim2.fromOffset(w, h)
+                    obj.boxStroke.Color = col
+
+                    if flags.espNames then
+                        obj.nameLbl.Visible = true
+                        obj.nameLbl.TextColor3 = col
+                        obj.nameLbl.Text = item.player and item.player.DisplayName or ("[NPC] " .. item.model.Name)
+                    else
+                        obj.nameLbl.Visible = false
+                    end
+
+                    if flags.espHp then
+                        local ratio = math.clamp(hp / math.max(1, item.hum.MaxHealth), 0, 1)
+                        obj.hpBack.Visible = true
+                        obj.hpFill.Size = UDim2.new(1, 0, ratio, 0)
+                        obj.hpFill.BackgroundColor3 = ratio <= 0.3 and COLORS.HpLow or (ratio <= 0.65 and COLORS.HpMid or COLORS.HpHigh)
+                    else
+                        obj.hpBack.Visible = false
+                    end
+
+                    if flags.espDistance then
+                        local hpPart = flags.espHp and string.format(" | %.0f HP", hp) or ""
+                        obj.distLbl.Visible = true
+                        obj.distLbl.Text = string.format("%.0f м%s", dist, hpPart)
+                    else
+                        obj.distLbl.Visible = false
+                    end
+                end
+            end
+        end
+
+        for m, obj in pairs(espObjects) do
+            if not activeModels[m] then
+                obj.holder.Visible = false
+            end
+        end
+    end
+end)
+
+_G.Spin360_v003_Cleanup = function()
+    alive = false
+    local hum = LocalPlayer.Character and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+    if hum then pcall(function() hum.WalkSpeed = baseWalkSpeed end) end
+    for _, c in ipairs(connections) do pcall(function() c:Disconnect() end) end
+    for _, obj in pairs(espObjects) do pcall(function() obj.holder:Destroy() end) end
+    pcall(function() ScreenGui:Destroy() end)
+    _G.Spin360_v003_Cleanup = nil
+end
